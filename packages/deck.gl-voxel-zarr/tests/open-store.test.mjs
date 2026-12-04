@@ -551,3 +551,12 @@ test('adding Icechunk path listing keeps the backend methods bound to their orig
   assert.deepEqual(opened.listPaths(), ['/', '/temperature']);
   assert.deepEqual(opened.listNodes(), source.listNodes());
 });
+
+test('the default browser fetch keeps its global receiver when called by FetchStore', async (context) => {
+  context.mock.method(globalThis, 'fetch', function () {
+    assert.equal(this, globalThis);
+    return Promise.resolve(new Response(new Uint8Array([7])));
+  });
+  const store = await openZarrStore('https://zarr.invalid/data/');
+  assert.deepEqual(await store.get('/value'), new Uint8Array([7]));
+});

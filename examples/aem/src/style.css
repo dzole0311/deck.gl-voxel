@@ -1,0 +1,221 @@
+@import 'maplibre-gl/dist/maplibre-gl.css';
+@import '@deck.gl-voxel/example-ui/styles.css';
+@source "./";
+
+body {
+  margin: 0;
+  overflow: hidden;
+}
+#map,
+#volume {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+#map {
+  opacity: 1;
+  pointer-events: none;
+}
+#volume {
+  touch-action: none;
+}
+.controls,
+.borehole-details {
+  position: fixed;
+  top: 16px;
+  inline-size: 20rem;
+  max-inline-size: calc(100dvw - 2rem);
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  padding: 20px;
+  display: grid;
+  gap: 12px;
+  background: color-mix(in oklab, var(--card) 80%, transparent);
+  backdrop-filter: blur(24px);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 1.4);
+  font-size: 14px;
+  z-index: 20;
+}
+.controls {
+  left: 16px;
+}
+.panel-heading {
+  display: flex;
+  min-height: 32px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.panel-status {
+  display: flex;
+  height: 32px;
+  align-items: center;
+  justify-content: end;
+  gap: 8px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+}
+.panel-actions {
+  display: flex;
+  gap: 8px;
+}
+.controls [data-slot='native-select-wrapper'] {
+  width: 100%;
+}
+.categories {
+  padding: 4px 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.categories legend {
+  font-weight: 500;
+  padding-top: 8px;
+}
+.swatch {
+  width: 14px;
+  height: 14px;
+  border: 1px solid #88939d;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.help,
+.metadata {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  line-height: 1.5;
+}
+.error {
+  font-size: 13px;
+  color: var(--destructive);
+  line-height: 1.4;
+}
+.controls a {
+  font-size: 12px;
+  text-decoration: underline;
+  color: var(--foreground);
+}
+.inspector-loading {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  color: var(--muted-foreground);
+}
+.borehole-details {
+  right: 16px;
+  z-index: 30;
+  overscroll-behavior: contain;
+}
+.borehole-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.borehole-header h2 {
+  margin: 0;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.borehole-summary {
+  display: grid;
+  gap: 6px;
+  padding-block: 10px;
+}
+.borehole-summary > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.borehole-summary dt {
+  color: var(--muted-foreground);
+}
+.borehole-summary dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.borehole-log {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.borehole-column {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+.borehole-column svg {
+  display: block;
+  inline-size: 48px;
+  block-size: 320px;
+  background: #f3f4f5;
+  border: 1px solid #b7c0c7;
+}
+.borehole-intervals {
+  max-block-size: min(360px, 55dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.borehole-intervals table {
+  inline-size: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.borehole-intervals caption {
+  text-align: start;
+  font-weight: 600;
+  padding-block-end: 6px;
+}
+.borehole-intervals thead {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--card);
+}
+.borehole-intervals th,
+.borehole-intervals td {
+  text-align: start;
+  vertical-align: top;
+  padding-block: 5px;
+  border-block-end: 1px solid var(--border);
+}
+.borehole-intervals td:first-child {
+  padding-inline-end: 8px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.borehole-swatch {
+  display: inline-block;
+  inline-size: 9px;
+  block-size: 9px;
+  margin-inline-end: 5px;
+  border: 1px solid #88939d;
+}
+@media (max-width: 640px) {
+  .controls {
+    top: 8px;
+    left: 8px;
+    max-inline-size: calc(100dvw - 16px);
+    max-height: 45dvh;
+    padding: 12px;
+  }
+  .controls.details-open {
+    display: none;
+  }
+  .borehole-details {
+    top: 8px;
+    right: 8px;
+    max-inline-size: calc(100dvw - 16px);
+    max-block-size: calc(100dvh - 16px);
+    padding: 12px;
+  }
+}

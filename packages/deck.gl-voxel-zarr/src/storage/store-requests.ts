@@ -16,7 +16,9 @@ interface ReadCancellationOptions {
 export function createFetchHandler(
   options: Pick<OpenZarrStoreOptions, 'fetch' | 'retry'>,
 ): (request: Request) => Promise<Response> {
-  const fetcher = options.fetch ?? globalThis.fetch;
+  // FetchStore calls its handler as an object method. Keep the browser's fetch
+  // bound to globalThis rather than letting that store become its receiver.
+  const fetcher = options.fetch ?? ((request: Request) => globalThis.fetch(request));
 
   return options.retry ? (request) => fetchWithRetries(request, fetcher) : fetcher;
 }

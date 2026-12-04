@@ -1,6 +1,7 @@
 import { Button } from '@deck.gl-voxel/example-ui/components/button';
 import { Card, CardContent, CardFooter } from '@deck.gl-voxel/example-ui/components/card';
 import { Checkbox } from '@deck.gl-voxel/example-ui/components/checkbox';
+import { HoverTooltip } from '@deck.gl-voxel/example-ui/components/hover-tooltip';
 import { Label } from '@deck.gl-voxel/example-ui/components/label';
 import {
   NativeSelect,
@@ -16,7 +17,6 @@ import { type Dataset, type DatasetId, datasets } from './datasets.js';
 import { ForecastRunControls } from './forecast-run-controls.js';
 import type { ForecastRun } from './forecast-runs.js';
 import { registerGribberishCodec } from './gribberish.js';
-import { HoverTooltip } from './hover-tooltip.js';
 import { FULL_BOUNDS } from './slice-geometry.js';
 import { Slices } from './slices.js';
 import { formatStackedTime } from './time-labels.js';
@@ -614,7 +614,11 @@ function App() {
           />
         </Suspense>
       ) : null}
-      {hover ? <HoverTooltip sample={hover} /> : null}
+      {hover ? (
+        <HoverTooltip x={hover.x} y={hover.y}>
+          {hover.text}
+        </HoverTooltip>
+      ) : null}
     </main>
   );
 }

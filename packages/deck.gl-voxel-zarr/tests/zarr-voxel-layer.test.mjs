@@ -759,6 +759,7 @@ test('layer cell limit overrides source options and rejects oversized URL grids 
 });
 
 test('failed cell reads restore the matching completed grid and meshes', async () => {
+  const displays = [];
   const requests = [];
   const loaded = [];
   const failures = [];
@@ -773,6 +774,7 @@ test('failed cell reads restore the matching completed grid and meshes', async (
           new Promise((resolve, reject) => requests.push({ query, resolve, reject })),
       ),
     onGridLoad: (grid) => loaded.push(grid),
+    onCellsUpdate: (cells) => displays.push(cells),
     onError: (error) => failures.push(error),
   });
 
@@ -795,6 +797,11 @@ test('failed cell reads restore the matching completed grid and meshes', async (
     assert.equal(layer.state.displayed, completed);
     assert.equal(layer.renderLayers()[0].props.mesh, mesh);
     assert.deepEqual(loaded, [completed.grid]);
+    assert.equal(
+      displays.at(-1)[0].mesh,
+      mesh,
+      'Application picking must also return to completed cells',
+    );
     assert.equal(failures.length, 1);
     assert.match(failures[0].message, /Chunk failed/);
   } finally {
@@ -902,6 +909,112 @@ test('source limits reach the reader while the layer validates its request timeo
       assert.equal(pending.length, 0, 'invalid limits do not read source chunks');
     } finally {
       layer.finalizeState();
+    }
+  }
+});
+
+test('hidden cell layers cancel pending reads and resume the current frame without publishing stale meshes', async () => {
+  const requests = [];
+  const updates = [];
+  const source = await controlledSource(
+    2,
+    (_index, query) =>
+      new Promise((resolve) => {
+        requests.push({ query, resolve });
+      }),
+  );
+  let layer = mount({
+    source,
+    renderMode: 'cells',
+    palette: new Uint8Array([0, 0, 255, 255]),
+    visible: false,
+    onCellsUpdate: (meshes) => updates.push(meshes),
+  });
+
+  try {
+    await setImmediate();
+    assert.equal(requests.length, 0);
+    layer = update(layer, { visible: true });
+    await waitFor(() => requests.length === 1);
+    requests[0].resolve({ dimensions: [2, 1, 1], values: new Float32Array([0.25, 0.25]) });
+    await waitFor(() => !layer.state.loading);
+    assert.equal(updates.length, 1);
+    const completed = layer.state.completed;
+    layer = update(layer, { frameIndex: 1 });
+    await waitFor(() => requests.length === 2);
+    layer = update(layer, { visible: false });
+    assert.equal(requests[1].query.signal.aborted, true);
+    requests[1].resolve({ dimensions: [2, 1, 1], values: new Float32Array([0.75, 0.75]) });
+    await setImmediate();
+    assert.equal(layer.state.completed, completed);
+    assert.equal(updates.length, 1);
+    layer = update(layer, { visible: true });
+    await waitFor(() => requests.length === 3);
+    requests[2].resolve({ dimensions: [2, 1, 1], values: new Float32Array([0.5, 0.5]) });
+    await waitFor(() => !layer.state.loading);
+    assert.equal(updates.length, 2);
+  } finally {
+    layer.finalizeState();
+    source.dispose();
+  }
+});
+
+test('changing cell palette size waits for compatible mesh bins without reading the source again', async () => {
+  let reads = 0;
+  const source = await controlledSource(1, async () => {
+    reads++;
+    return { dimensions: [2, 1, 1], values: new Float32Array([0.25, 0.75]) };
+  });
+  let layer = mount({ source, renderMode: 'cells', palette: new Uint8Array([0, 0, 255, 255]) });
+  try {
+    await waitFor(() => !layer.state.loading);
+    assert.equal(layer.renderLayers()[0].props.mesh.binCount, 1);
+    layer = update(layer, { palette: new Uint8Array([255, 0, 0, 255, 0, 0, 255, 255]) });
+    assert.equal(
+      layer.renderLayers().length,
+      0,
+      'An old mesh must not reach the renderer with the wrong palette size',
+    );
+    await waitFor(
+      () =>
+        layer.state.displayed?.kind === 'cells' && layer.state.displayed.meshes[0].binCount === 2,
+    );
+    assert.equal(layer.renderLayers()[0].props.mesh.binCount, 2);
+    assert.equal(reads, 1);
+  } finally {
+    layer.finalizeState();
+    source.dispose();
+  }
+});
+
+test('replacing a hidden source opens the new reader only when the layer becomes visible', async () => {
+  const reads = [0, 0];
+  const sources = await Promise.all(
+    [0.25, 0.75].map((value, index) =>
+      controlledSource(1, async () => {
+        reads[index]++;
+        return { dimensions: [2, 1, 1], values: new Float32Array([value, value]) };
+      }),
+    ),
+  );
+  let layer = mount({
+    source: sources[0],
+    renderMode: 'cells',
+    palette: new Uint8Array([0, 0, 255, 255]),
+  });
+  try {
+    await waitFor(() => !layer.state.loading);
+    layer = update(layer, { visible: false, source: sources[1] });
+    await setImmediate();
+    assert.deepEqual(reads, [1, 0]);
+    layer = update(layer, { visible: true });
+    await waitFor(() => !layer.state.loading);
+    assert.deepEqual(reads, [1, 1]);
+    assert.equal(layer.state.displayed.grid.values[0], 0.75);
+  } finally {
+    layer.finalizeState();
+    for (const source of sources) {
+      source.dispose();
     }
   }
 });

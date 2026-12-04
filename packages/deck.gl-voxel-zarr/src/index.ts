@@ -52,6 +52,7 @@ export {
 } from './viewport-loading/grid-view-reader.js';
 export { ZarrVoxelLayer } from './zarr-voxel-layer.js';
 export type {
+  ZarrCellDisplay,
   ZarrCellLayerProps,
   ZarrGridSourceOptions,
   ZarrVoxelLayerProps,

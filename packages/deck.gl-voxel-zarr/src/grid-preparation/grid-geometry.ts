@@ -171,7 +171,15 @@ export async function readGridGeometry(
     ...(target && { vertical: target }),
   };
 
+  let reservedBytes = requiredBytes;
   const context: GridReadContext = {
+    reserveBytes(bytes) {
+      reservedBytes += bytes;
+
+      if (!Number.isSafeInteger(reservedBytes) || reservedBytes > maxBytes) {
+        throw new Error(`Grid preparation and native coverage exceed maxBytes (${maxBytes}).`);
+      }
+    },
     field,
     options: request,
     selection,

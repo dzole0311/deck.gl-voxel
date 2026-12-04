@@ -25,11 +25,7 @@ import {
   type GridVerticalCoordinates,
   type PreparedGrid,
 } from './grid-types.js';
-import {
-  type GridReadContext,
-  getCoordinateDimensionIndices,
-  readGridArray,
-} from './read-array.js';
+import { type GridReadContext, getFieldDimensionIndices, readGridArray } from './read-array.js';
 
 // Converting units can turn the same height into two slightly different numbers.
 // For example one calculation may give 10 and another 10.000000000000002.
@@ -136,7 +132,7 @@ export async function readVerticalCoordinates(
     throw new Error('Physical coordinates must contain numeric values.');
   }
 
-  const fieldDimensionIndices = getCoordinateDimensionIndices(context.field, array);
+  const fieldDimensionIndices = getFieldDimensionIndices(context.field, array);
   // Rank alone does not make heights vary by column. For example [time, z]
   // still becomes one shared axis after selecting the requested time index.
   const hasColumnHeights = fieldDimensionIndices.some((index) =>

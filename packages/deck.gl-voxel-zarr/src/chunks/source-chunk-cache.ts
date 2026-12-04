@@ -41,8 +41,11 @@ export class SourceChunkCache {
   private readonly arraysById = new Map<number, ChunkSource>();
   private nextArrayId = 0;
   private readonly cache: ChunkCache<string, Chunk<NumericDataType>>;
+  /** Retained decoded-byte budget. Pending reads and prepared grids are separate. */
+  readonly maxBytes: number;
 
   constructor(options: SourceChunkCacheOptions) {
+    this.maxBytes = options.maxBytes;
     this.cache = new ChunkCache({
       ...options,
       load: async (key, signal) => {
@@ -61,6 +64,7 @@ export class SourceChunkCache {
         const chunk = await array.getChunk(coordinates, { signal });
 
         signal.throwIfAborted();
+
         // Some codecs return a view into a larger allocation. Retain only this chunk's bytes.
         return chunk.data.byteLength === chunk.data.buffer.byteLength
           ? chunk
@@ -123,9 +127,13 @@ export class SourceChunkCache {
   /**
    * Routes Zarrita get and getChunk calls through the cache without changing array types.
    * Wrap each read separately when its priority differs. The wrappers share cached chunks.
+   * A priority function receives stored chunk coordinates. Lower scores start first.
    */
   readonly wrapArray = defineArrayExtension(
-    (array, options: { readonly priority?: number } = {}) => {
+    (
+      array,
+      options: { readonly priority?: number | ((coordinates: readonly number[]) => number) } = {},
+    ) => {
       if (!(array.is('number') || array.is('bigint'))) {
         throw new Error(`Expected numeric chunk data at ${array.path}.`);
       }
@@ -134,7 +142,14 @@ export class SourceChunkCache {
 
       return {
         getChunk: (coordinates: number[], request?: { signal?: AbortSignal }) =>
-          this.read(array, coordinates, request?.signal, options.priority),
+          this.read(
+            array,
+            coordinates,
+            request?.signal,
+            typeof options.priority === 'function'
+              ? options.priority(coordinates)
+              : options.priority,
+          ),
       };
     },
   );

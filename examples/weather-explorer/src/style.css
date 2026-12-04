@@ -2,36 +2,6 @@
 
 @source "./";
 
-@theme inline {
-  --radius-sm: calc(var(--radius) * 0.6);
-  --radius-md: calc(var(--radius) * 0.8);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) * 1.4);
-}
-
-/* Aqua stays in the glass and hover surfaces. Controls use ink for contrast. */
-:root {
-  --radius: 0.625rem;
-  --background: #f7f9f8;
-  --foreground: #253033;
-  --card: color-mix(in oklab, #85ced1 8%, var(--background));
-  --card-foreground: var(--foreground);
-  --popover: var(--background);
-  --popover-foreground: var(--foreground);
-  --primary: #253033;
-  --primary-foreground: #ffffff;
-  --secondary: color-mix(in oklab, var(--foreground) 5%, var(--background));
-  --secondary-foreground: var(--foreground);
-  --muted: color-mix(in oklab, var(--foreground) 8%, var(--background));
-  --muted-foreground: #586565;
-  --accent: color-mix(in oklab, #85ced1 18%, var(--background));
-  --accent-foreground: var(--foreground);
-  --destructive: #ad2831;
-  --border: color-mix(in oklab, var(--foreground) 10%, var(--background));
-  --input: color-mix(in oklab, var(--foreground) 18%, var(--background));
-  --ring: color-mix(in oklab, var(--foreground) 75%, #85ced1);
-}
-
 body {
   margin: 0;
   color-scheme: light;

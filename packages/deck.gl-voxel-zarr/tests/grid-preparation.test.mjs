@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { IcechunkStore } from 'icechunk-js';
+import { cellValue } from '../../deck.gl-voxel/dist/cells/grid.js';
 import {
   openZarrField,
+  openZarrGridReader,
+  openZarrGridViewReader,
   openZarrStore,
   prepareFieldGrid,
+  prepareGridCells,
   readFieldMetadata,
   SourceChunkCache,
 } from '../dist/index.js';
+import { CellRegionLoading } from '../dist/viewport-loading/cell-region-loading.js';
 
 const encode = (value) => new TextEncoder().encode(JSON.stringify(value));
 const region = { start: [0, 0, 0], end: [2, 1, 3] };
@@ -44,7 +50,12 @@ function fixture() {
       }),
     );
 
-    const constructors = { float32: Float32Array, float64: Float64Array, int16: Int16Array };
+    const constructors = {
+      uint8: Uint8Array,
+      float32: Float32Array,
+      float64: Float64Array,
+      int16: Int16Array,
+    };
     const chunkCounts = shape.map((size, axis) => Math.ceil(size / chunks[axis]));
     const positions = Array(shape.length).fill(0);
     const count = chunks.reduce((total, size) => total * size, 1);
@@ -951,5 +962,843 @@ test('plain placement preserves unequal vertical intervals before regular sampli
     }
   } finally {
     chunks.dispose();
+  }
+});
+
+/** A scalar overview has fewer samples but its measured footprint stays on the native grid. */
+function coverageFixture() {
+  const data = fixture();
+  const path = 'survey';
+  const metadata = {
+    'proj:code': 'EPSG:3857',
+    'spatial:dimensions': ['y', 'x'],
+    'spatial:registration': 'pixel',
+    'spatial:shape': [4, 8],
+    'spatial:transform': [100, 0, 0, 0, -100, 400],
+    multiscales: {
+      layout: [
+        { asset: '0', 'spatial:shape': [4, 8], 'spatial:transform': [100, 0, 0, 0, -100, 400] },
+        { asset: '1', 'spatial:shape': [1, 2], 'spatial:transform': [400, 0, 0, 0, -400, 400] },
+      ],
+    },
+  };
+  data.files.set(
+    '/survey/zarr.json',
+    encode({ zarr_format: 3, node_type: 'group', attributes: metadata }),
+  );
+  data.add(`${path}/0`, ['z', 'y', 'x'], [2, 4, 8], [2, 2, 4], () => 0.25);
+  data.add(`${path}/1`, ['z', 'y', 'x'], [2, 1, 2], [2, 1, 2], () => 0.75);
+  data.add(`${path}/z`, ['z'], [2], [2], ([z]) => z * 10 - 15, { units: 'm', positive: 'up' });
+  data.add(
+    `${path}/validity`,
+    ['z', 'y', 'x'],
+    [2, 4, 8],
+    [2, 2, 4],
+    ([, , x]) => (x === 3 || x === 4 ? 0 : 1),
+    {},
+    'uint8',
+  );
+  data.add(`${path}/ground`, ['y', 'x'], [4, 8], [2, 4], ([, x]) => 10000 + x * 100, {
+    units: 'cm',
+    positive: 'up',
+    actual_range: [10000, 10700],
+  });
+
+  return {
+    ...data,
+    options: {
+      field: path,
+      verticalCoordinates: `${path}/z`,
+      validity: `${path}/validity`,
+      groundElevation: `${path}/ground`,
+    },
+  };
+}
+
+test('scalar overviews keep native mask gaps and local ground heights for cells', async () => {
+  const data = coverageFixture();
+  const reader = await openZarrGridReader(data.store, data.options);
+
+  try {
+    const grid = await reader.read(0);
+    const meshes = await prepareGridCells(grid, 4, [0, 1]);
+    const native = meshes[0].grid;
+
+    assert.deepEqual(grid.dimensions, [2, 1, 2]);
+    assert.deepEqual(native.dimensions, [8, 4, 2]);
+    assert.deepEqual([...native.ground.slice(0, 8)], [100, 101, 102, 103, 104, 105, 106, 107]);
+    for (let z = 0; z < 2; z++) {
+      for (let y = 0; y < 4; y++) {
+        for (let x = 0; x < 8; x++) {
+          const value = cellValue(native, x, y, z);
+          assert.equal(Number.isFinite(value), x !== 3 && x !== 4);
+          if (Number.isFinite(value)) {
+            assert.equal(value, 0.75);
+          }
+        }
+      }
+    }
+    assert.deepEqual([...grid.vertical.centers], [-15, -5]);
+    assert.ok(!data.reads.some((path) => path.startsWith('/survey/0/c/')));
+  } finally {
+    reader.dispose();
+  }
+});
+
+test('coverage excludes earlier measured samples before category filtering and can be deselected', async () => {
+  const data = coverageFixture();
+  const owner = await openZarrGridReader(data.store, data.options);
+  const reader = await openZarrGridReader(data.store, data.options);
+
+  try {
+    const masked = await reader.read(0, { excludeSources: [owner] });
+    assert.ok(masked.readiness.every((status) => status === 2));
+    assert.equal((await prepareGridCells(masked, 4, [0, 1])).length, 0);
+    const unmasked = await reader.read(0);
+    assert.ok((await prepareGridCells(unmasked, 4, [0, 1])).some((mesh) => mesh.count > 0));
+  } finally {
+    owner.dispose();
+    reader.dispose();
+  }
+});
+
+test('shared source caches remain usable after a borrowing field is disposed', async () => {
+  const data = coverageFixture();
+  const shared = new SourceChunkCache({ maxBytes: 1024 * 1024 });
+  const first = await openZarrGridReader(data.store, { ...data.options, cache: shared });
+  const second = await openZarrGridReader(data.store, { ...data.options, cache: shared });
+
+  try {
+    await first.read(0);
+    first.dispose();
+    assert.ok((await second.read(0)).readiness.some((status) => status === 1));
+  } finally {
+    first.dispose();
+    second.dispose();
+    shared.dispose();
+  }
+});
+
+test('coverage helper dimensions are checked before accepting misaligned masks', async () => {
+  const data = coverageFixture();
+  data.add('survey/validity', ['z', 'y', 'x'], [2, 4, 7], [2, 2, 4], () => 1, {}, 'uint8');
+  const reader = await openZarrGridReader(data.store, data.options);
+
+  try {
+    await assert.rejects(reader.read(0), /Coverage shape/);
+  } finally {
+    reader.dispose();
+  }
+});
+
+test('an empty camera selection reads neither scalar nor coverage chunks', async () => {
+  const data = coverageFixture();
+  const reader = await openZarrGridReader(data.store, data.options);
+
+  try {
+    const grid = await reader.read(0, { readRegions: [] });
+    assert.ok(grid.readiness.every((status) => status === 0));
+    assert.ok(!data.reads.some((path) => /\/(?:validity|ground|0|1)\/c\//.test(path)));
+  } finally {
+    reader.dispose();
+  }
+});
+
+test('ground range uses the same physical units as prepared cells', async () => {
+  const data = coverageFixture();
+  const view = await openZarrGridViewReader(data.store, { ...data.options, adaptive: true });
+
+  try {
+    assert.deepEqual(view.groundRange, [100, 107]);
+  } finally {
+    view.dispose();
+  }
+});
+
+test('a missing overview-center mask does not erase neighboring measured native cells', async () => {
+  const data = coverageFixture();
+  data.add(
+    'survey/validity',
+    ['z', 'y', 'x'],
+    [2, 4, 8],
+    [2, 2, 4],
+    ([, , x]) => (x === 2 || x === 6 ? 0 : 1),
+    {},
+    'uint8',
+  );
+  const reader = await openZarrGridReader(data.store, data.options);
+
+  try {
+    const grid = await reader.read(0);
+    assert.ok(grid.values.every(Number.isNaN));
+    const meshes = await prepareGridCells(grid, 4, [0, 1]);
+    assert.ok(meshes.some((mesh) => mesh.count > 0));
+    assert.equal(cellValue(meshes[0].grid, 1, 0, 0), 0.75);
+    assert.ok(Number.isNaN(cellValue(meshes[0].grid, 2, 0, 0)));
+  } finally {
+    reader.dispose();
+  }
+});
+
+/** Two overlapping fields with heights that change between time steps. */
+async function overlapFixture() {
+  const data = fixture();
+  const axes = ['time', 'z', 'y', 'x'];
+  const shape = [2, 2, 1, 2];
+  const chunks = [1, 2, 1, 2];
+  data.add('owner', axes, shape, chunks, () => 0.25);
+  data.add('target', axes, shape, chunks, () => 0.75);
+  data.add('validity', axes, shape, chunks, () => 1, {}, 'uint8');
+  data.add('height', ['time', 'z'], [2, 2], [1, 2], ([time, z]) => time * 100 + z * 10, {
+    units: 'm',
+    positive: 'up',
+  });
+  const layout = { axes, origin: [0, 1, 0], spacing: [1, -1, 1] };
+  const owner = await openZarrGridReader(data.store, {
+    field: 'owner',
+    layout,
+    validity: 'validity',
+    verticalCoordinates: 'height',
+  });
+  const target = await openZarrGridReader(data.store, { field: 'target', layout });
+
+  return { ...data, owner, target };
+}
+
+test('overlap coordinates survive cache eviction and follow time selection', async () => {
+  const { owner, target, reads } = await overlapFixture();
+
+  try {
+    for (const frameIndex of [0, 1]) {
+      for (let read = 0; read < 2; read++) {
+        owner.cache.clear();
+        target.cache.clear();
+        const grid = await target.read(frameIndex, { excludeSources: [owner] });
+        assert.ok(
+          frameIndex === 0 ? grid.values.every(Number.isNaN) : grid.values.every(Number.isFinite),
+          'Overlap filtering must use the heights belonging to the selected frame',
+        );
+      }
+
+      assert.equal(
+        reads.filter((path) => path === `/height/c/${frameIndex}/0`).length,
+        1,
+        'Overlap checks must reuse the height coordinates after source chunks are cleared',
+      );
+    }
+  } finally {
+    owner.dispose();
+    target.dispose();
+  }
+});
+
+test('overlap coordinate reads support cancellation and retry after failure', async () => {
+  const { store, owner, target } = await overlapFixture();
+  const original = store.get;
+  let release;
+  let started;
+  let heightReads = 0;
+  const held = new Promise((resolve) => {
+    release = resolve;
+  });
+  const requested = new Promise((resolve) => {
+    started = resolve;
+  });
+  store.get = async (path, options) => {
+    if (path === '/height/c/0/0') {
+      heightReads++;
+
+      if (heightReads === 1) {
+        started();
+        await held;
+        throw new Error('Coordinate read failed');
+      }
+    }
+
+    return original(path, options);
+  };
+  const controller = new AbortController();
+  const first = target.read(0, { excludeSources: [owner], signal: controller.signal });
+
+  try {
+    await requested;
+    const shared = target.read(0, { excludeSources: [owner] });
+    await setImmediate();
+    controller.abort();
+    await assert.rejects(first, { name: 'AbortError' });
+
+    const rejected = assert.rejects(shared, /Coordinate read failed/);
+    release();
+    await rejected;
+
+    const grid = await target.read(0, { excludeSources: [owner] });
+    assert.ok(grid.values.every(Number.isNaN));
+    assert.equal(heightReads, 2, 'Retry the failed read rather than keeping its rejected promise');
+  } finally {
+    release();
+    owner.dispose();
+    target.dispose();
+  }
+});
+
+test('cancelling a helper metadata wait keeps the shared opening usable', async () => {
+  const data = coverageFixture();
+  const reader = await openZarrGridReader(data.store, data.options);
+  const original = data.store.get;
+  let release;
+  const held = new Promise((resolve) => {
+    release = resolve;
+  });
+  data.store.get = async (path, options) => {
+    if (path === '/survey/ground/zarr.json') {
+      await held;
+    }
+    return original(path, options);
+  };
+  const controller = new AbortController();
+  const first = reader.getGroundRange(controller.signal);
+  controller.abort();
+
+  try {
+    await assert.rejects(first, { name: 'AbortError' });
+    release();
+    assert.deepEqual(await reader.getGroundRange(), [100, 107]);
+  } finally {
+    release();
+    reader.dispose();
+  }
+});
+
+test('changing an excluded source invalidates the view even when its array path is unchanged', async () => {
+  const data = coverageFixture();
+  const empty = coverageFixture();
+  empty.add('survey/validity', ['z', 'y', 'x'], [2, 4, 8], [2, 2, 4], () => 0, {}, 'uint8');
+  const owner = await openZarrGridReader(data.store, data.options);
+  const otherOwner = await openZarrGridReader(empty.store, empty.options);
+  const view = await openZarrGridViewReader(data.store, data.options);
+  const options = {
+    volumeToClip: [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, -1, -1, -1, 1],
+    signal: new AbortController().signal,
+  };
+
+  try {
+    const hidden = await view.readPrepared(0, { ...options, excludeSources: [owner] });
+    const shown = await view.readPrepared(0, { ...options, excludeSources: [otherOwner] });
+    assert.ok(hidden.values.every(Number.isNaN));
+    assert.ok(shown.values.some(Number.isFinite));
+  } finally {
+    view.dispose();
+    owner.dispose();
+    otherOwner.dispose();
+  }
+});
+
+test('native mask and ground chunks use the same position priority as scalar reads', async () => {
+  const data = coverageFixture();
+  const shared = new SourceChunkCache({ maxBytes: 1024 * 1024, maxRequests: 1 });
+  const reader = await openZarrGridReader(data.store, { ...data.options, cache: shared });
+
+  try {
+    await reader.read(0, {
+      priorityForPosition: (x, y) => Math.abs(x - 600) + Math.abs(y - 100),
+    });
+    assert.equal(
+      data.reads.find((path) => path.includes('/validity/c/')),
+      '/survey/validity/c/0/1/1',
+    );
+    assert.equal(
+      data.reads.find((path) => path.includes('/ground/c/')),
+      '/survey/ground/c/1/1',
+    );
+  } finally {
+    reader.dispose();
+    shared.dispose();
+  }
+});
+
+test('native helper arrays share the preparation budget and fail before reading oversized coverage', async () => {
+  const data = coverageFixture();
+  const reader = await openZarrGridReader(data.store, { ...data.options, maxBytes: 320 });
+
+  try {
+    await assert.rejects(reader.read(0), /exceed maxBytes/);
+    assert.ok(!data.reads.some((path) => /\/(?:validity|ground|0|1)\/c\//.test(path)));
+  } finally {
+    reader.dispose();
+  }
+});
+
+test('pinning a scalar overview still uses the finest validity and ground grid', async () => {
+  const data = coverageFixture();
+  const reader = await openZarrGridReader(data.store, { ...data.options, levelPath: '1' });
+
+  try {
+    const grid = await reader.read(0);
+    const meshes = await prepareGridCells(grid, 4, [0, 1]);
+    assert.deepEqual(grid.dimensions, [2, 1, 2]);
+    assert.deepEqual(meshes[0].grid.dimensions, [8, 4, 2]);
+    assert.equal(meshes[0].grid.ground[0], 100);
+    assert.ok(Number.isNaN(cellValue(meshes[0].grid, 3, 0, 0)));
+  } finally {
+    reader.dispose();
+  }
+});
+
+test('geographic native masks keep row placement and measured gaps', async () => {
+  const data = coverageFixture();
+  const group = JSON.parse(new TextDecoder().decode(data.files.get('/survey/zarr.json')));
+  group.attributes['proj:code'] = 'EPSG:4326';
+  group.attributes['spatial:transform'] = [1, 0, -4, 0, -1, 2];
+  group.attributes.multiscales.layout[0]['spatial:transform'] = [1, 0, -4, 0, -1, 2];
+  group.attributes.multiscales.layout[1]['spatial:transform'] = [4, 0, -4, 0, -4, 2];
+  data.files.set('/survey/zarr.json', encode(group));
+  const reader = await openZarrGridReader(data.store, data.options);
+
+  try {
+    const meshes = await prepareGridCells(await reader.read(0), 4, [0, 1]);
+    assert.equal(meshes.length, 4);
+    assert.ok(meshes.every((mesh) => mesh.grid.dimensions[1] === 1));
+    assert.ok(meshes.every((mesh) => Number.isNaN(cellValue(mesh.grid, 3, 0, 0))));
+    assert.ok(meshes.every((mesh) => cellValue(mesh.grid, 2, 0, 0) === 0.75));
+  } finally {
+    reader.dispose();
+  }
+});
+
+test('native coverage preserves irregular physical height intervals', async () => {
+  const data = coverageFixture();
+  data.add('survey/0', ['z', 'y', 'x'], [3, 4, 8], [3, 2, 4], () => 0.25);
+  data.add('survey/1', ['z', 'y', 'x'], [3, 1, 2], [3, 1, 2], () => 0.75);
+  data.add('survey/z', ['z'], [3], [3], ([z]) => [-20, -12, -2][z], { units: 'm', positive: 'up' });
+  data.add('survey/validity', ['z', 'y', 'x'], [3, 4, 8], [3, 2, 4], () => 1, {}, 'uint8');
+  const reader = await openZarrGridReader(data.store, data.options);
+
+  try {
+    const meshes = await prepareGridCells(await reader.read(0), 4, [0, 1]);
+    assert.equal(meshes[0].grid.verticalBounds.layout, 'axis');
+    assert.deepEqual([...meshes[0].grid.verticalBounds.values], [-24, -16, -16, -7, -7, 3]);
+  } finally {
+    reader.dispose();
+  }
+});
+
+test('only measured native heights must fit float32 renderer coordinates', async () => {
+  for (const measured of [true, false]) {
+    const data = coverageFixture();
+    data.add(
+      'survey/z',
+      ['z'],
+      [2],
+      [2],
+      ([z]) => 100000000 + z,
+      { units: 'm', positive: 'up' },
+      'float64',
+    );
+    data.add(
+      'survey/validity',
+      ['z', 'y', 'x'],
+      [2, 4, 8],
+      [2, 2, 4],
+      () => (measured ? 1 : 0),
+      {},
+      'uint8',
+    );
+    const reader = await openZarrGridReader(data.store, data.options);
+
+    try {
+      const prepare = async () => prepareGridCells(await reader.read(0), 4, [0, 1]);
+
+      if (measured) {
+        await assert.rejects(prepare(), /float32 cell renderer/);
+      } else {
+        assert.deepEqual(await prepare(), []);
+      }
+    } finally {
+      reader.dispose();
+    }
+  }
+});
+
+test('trimming empty native heights keeps physical placement and overview values unchanged', async () => {
+  const data = coverageFixture();
+  data.add(
+    'survey/validity',
+    ['z', 'y', 'x'],
+    [2, 4, 8],
+    [2, 2, 4],
+    ([z, y, x]) => (z === 1 && y === 0 && x === 2 ? 1 : 0),
+    {},
+    'uint8',
+  );
+  const reader = await openZarrGridReader(data.store, data.options);
+
+  try {
+    const meshes = await prepareGridCells(await reader.read(0), 4, [0, 1]);
+    assert.equal(meshes.length, 1);
+    assert.equal(meshes[0].grid.dimensions[2], 1);
+    assert.equal(meshes[0].grid.origin[2], -10);
+    assert.equal(meshes[0].grid.spacing[2], 10);
+    assert.equal(cellValue(meshes[0].grid, 2, 0, 0), 0.75);
+    assert.equal(meshes[0].count, 1);
+  } finally {
+    reader.dispose();
+  }
+});
+
+test('sparse native overview values keep their positions and valid zeroes', async () => {
+  const data = coverageFixture();
+  data.add(
+    'survey/1',
+    ['z', 'y', 'x'],
+    [2, 1, 2],
+    [2, 1, 2],
+    ([z, , x]) =>
+      [
+        [0, 0.9],
+        [0.3, 0.7],
+      ][z][x],
+  );
+  data.add(
+    'survey/validity',
+    ['z', 'y', 'x'],
+    [2, 4, 8],
+    [2, 2, 4],
+    ([z, y, x]) =>
+      (z === 0 && y === 0 && x === 0) ||
+      (z === 0 && y === 1 && x === 5) ||
+      (z === 1 && y === 3 && x === 2)
+        ? 1
+        : 0,
+    {},
+    'uint8',
+  );
+  const reader = await openZarrGridReader(data.store, data.options);
+
+  try {
+    const meshes = await prepareGridCells(await reader.read(0), 10, [0, 1]);
+    const grid = meshes[0].grid;
+    assert.equal(cellValue(grid, 0, 0, 0), 0);
+    assert.equal(cellValue(grid, 5, 1, 0), Math.fround(0.9));
+    assert.equal(cellValue(grid, 2, 3, 1), Math.fround(0.3));
+    assert.ok(Number.isNaN(cellValue(grid, 1, 0, 0)));
+  } finally {
+    reader.dispose();
+  }
+});
+
+test('independent native regions read only their own coverage and keep their measured edges', async () => {
+  const data = coverageFixture();
+  const reader = await openZarrGridReader(data.store, data.options);
+  try {
+    const grid = await reader.read(0, {
+      levelIndex: 1,
+      region: { start: [1, 0, 0], end: [2, 1, 2] },
+      nativeRegion: { start: [4, 0, 0], end: [8, 4, 2] },
+    });
+    assert.deepEqual(grid.nativeCoverage.dimensions, [4, 4, 2]);
+    assert.ok(
+      !data.reads.some((path) => path.endsWith('/validity/c/0/0/0')),
+      'A neighboring native mask must not delay this region',
+    );
+    const meshes = await prepareGridCells(grid, 4, [0, 1]);
+    const native = meshes[0].grid;
+    assert.deepEqual([...native.ground.slice(0, 4)], [104, 105, 106, 107]);
+    for (let z = 0; z < 2; z++) {
+      for (let y = 0; y < 4; y++) {
+        for (let x = 0; x < 4; x++) {
+          assert.equal(Number.isFinite(cellValue(native, x, y, z)), x !== 0);
+        }
+      }
+    }
+    assert.equal(grid.nativeCoverage.horizontal.affine[2], 450);
+  } finally {
+    reader.dispose();
+  }
+});
+
+/** Two native footprints that read neighboring overview values. */
+function nativeCellRegions() {
+  return [0, 4].map((x) => ({
+    id: String(x),
+    nativeRegion: { start: [x, 0, 0], end: [x + 4, 4, 2] },
+    region: { start: [x / 4, 0, 0], end: [x / 4 + 1, 1, 2] },
+    levelIndex: 1,
+    priority: x,
+    min: [x / 8, 0, 0],
+    max: [(x + 4) / 8, 1, 1],
+  }));
+}
+
+function fullViewOptions(signal = new AbortController().signal) {
+  return {
+    signal,
+    viewportSize: [800, 600],
+    volumeToClip: [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, -1, -1, -1, 1],
+  };
+}
+
+test('native cell regions reuse meshes and reject late cancelled coverage without closing a borrowed source', async () => {
+  const data = coverageFixture();
+  const source = await openZarrGridReader(data.store, { ...data.options, adaptive: true });
+  const view = await openZarrGridViewReader(source);
+  const cells = new CellRegionLoading();
+  const controller = new AbortController();
+  let release;
+  const blocked = new Promise((resolve) => {
+    release = resolve;
+  });
+  const get = data.store.get;
+  data.store.get = async (path, options) => {
+    if (path === '/survey/validity/c/0/0/0') {
+      await blocked;
+    }
+    return get(path, options);
+  };
+  const plans = nativeCellRegions();
+  const options = fullViewOptions(controller.signal);
+  const style = { binCount: 4, valueRange: [0, 1], onUpdate() {}, onGridLoad() {} };
+  const pending = cells.read(view, plans, 0, options, style);
+  const cancelled = assert.rejects(pending, /changed view/);
+  try {
+    for (let attempt = 0; attempt < 100 && !cells.cells.length; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.ok(cells.cells.length, 'A different region must display before the blocked mask');
+    assert.ok(cells.cells.every((cell) => cell.mesh.grid.ground.every((height) => height >= 104)));
+    controller.abort(new Error('changed view'));
+    release();
+    await cancelled;
+    const signal = new AbortController().signal;
+    const previous = cells.cells[0].mesh;
+    const reads = data.reads.length;
+    await cells.read(view, [plans[1]], 0, { ...options, signal }, style);
+    assert.equal(cells.cells[0].mesh, previous, 'A completed unchanged region must keep its mesh');
+    await cells.read(view, [plans[1]], 0, { ...options, signal }, { ...style, binCount: 8 });
+    assert.equal(cells.cells[0].mesh.binCount, 8);
+    assert.equal(data.reads.length, reads, 'Changing palette bins must reuse compact cell input');
+    assert.ok(
+      cells.cells.every((cell) => cell.mesh.grid.ground.every((height) => height >= 104)),
+      'Cancelled regions cannot reappear',
+    );
+    cells.clear();
+    view.dispose();
+    assert.ok(
+      (await source.read(0)).values.length,
+      'A borrowed source remains usable after its view closes',
+    );
+  } finally {
+    release();
+    controller.abort();
+    view.dispose();
+    source.dispose();
+  }
+});
+
+test('native regions retain coverage while a new area loads and reuse meshes when returning', async () => {
+  const data = coverageFixture();
+  const source = await openZarrGridReader(data.store, { ...data.options, adaptive: true });
+  const view = await openZarrGridViewReader(source);
+  const loading = new CellRegionLoading();
+  const plans = nativeCellRegions();
+  const options = fullViewOptions();
+  const style = { binCount: 4, valueRange: [0, 1], onUpdate() {}, onGridLoad() {} };
+  let release;
+  try {
+    await loading.read(view, [plans[0]], 0, options, style);
+    const original = loading.cells[0].mesh;
+    const get = data.store.get;
+    const blocked = new Promise((resolve) => {
+      release = resolve;
+    });
+    let requested = false;
+    data.store.get = async (path, options) => {
+      if (path === '/survey/validity/c/0/0/1') {
+        requested = true;
+        await blocked;
+      }
+      return get(path, options);
+    };
+    const pending = loading.read(view, [plans[1]], 0, options, style);
+    for (let attempt = 0; attempt < 100 && !requested; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(requested, true);
+    assert.equal(
+      loading.cells[0].mesh,
+      original,
+      'The previous area must remain drawn while its replacement loads',
+    );
+    release();
+    await pending;
+    assert.ok(
+      loading.cells.every((cell) => cell.mesh.grid.ground.every((height) => height >= 104)),
+      'Old coverage must stop drawing after the new area is ready',
+    );
+    const reads = data.reads.length;
+    await loading.read(view, [plans[0]], 0, options, style);
+    assert.equal(loading.cells[0].mesh, original, 'Returning must reuse the already prepared mesh');
+    assert.equal(data.reads.length, reads, 'Returning must not even repeat helper preparation');
+    await loading.read(view, [plans[0]], 0, { ...options, exaggeration: 2 }, style);
+    const stretched = loading.getDebugState(view);
+    await loading.read(view, [plans[0]], 0, { ...options, exaggeration: 3 }, style);
+    assert.notDeepEqual(
+      loading.getDebugState(view).chunks[0].min,
+      stretched.chunks[0].min,
+      'Retained inspector bounds must follow new height exaggeration',
+    );
+  } finally {
+    release?.();
+    loading.clear();
+    view.dispose();
+    source.dispose();
+  }
+});
+
+for (const icechunk of [false, true]) {
+  test(`native region loading shares the preparation path for plain Zarr${icechunk ? ' through Icechunk' : ''}`, async (context) => {
+    const data = fixture();
+    data.add('values', ['z', 'y', 'x'], [2, 4, 8], [2, 2, 4], () => 0.5);
+    data.add(
+      'mask',
+      ['z', 'y', 'x'],
+      [2, 4, 8],
+      [2, 2, 4],
+      ([, , x]) => (x === 3 ? 0 : 1),
+      {},
+      'uint8',
+    );
+    context.mock.method(IcechunkStore, 'open', async () => ({
+      ...data.store,
+      listNodes: () => [],
+    }));
+    const store = icechunk ? await openZarrStore('https://fixture.test/data.icechunk') : data.store;
+    const source = await openZarrGridReader(store, {
+      field: 'values',
+      validity: 'mask',
+      adaptive: true,
+      layout: { axes: ['z', 'y', 'x'], origin: [0, 4, -20], spacing: [1, -1, 10] },
+    });
+    const view = await openZarrGridViewReader(source);
+    const loading = new CellRegionLoading();
+    const options = fullViewOptions();
+    try {
+      const plans = view.selectCellRegions(options);
+      assert.ok(plans.length);
+      await loading.read(view, plans, 0, options, {
+        binCount: 4,
+        valueRange: [0, 1],
+        onUpdate() {},
+        onGridLoad() {},
+      });
+      assert.equal(loading.cells.length, 1);
+      assert.equal(cellValue(loading.cells[0].mesh.grid, 3, 0, 0), NaN);
+      assert.equal(cellValue(loading.cells[0].mesh.grid, 4, 0, 0), 0.5);
+    } finally {
+      loading.clear();
+      view.dispose();
+      source.dispose();
+    }
+  });
+}
+
+test('cancelling native refinement preserves the completed resolution for reuse', async () => {
+  const data = coverageFixture();
+  const source = await openZarrGridReader(data.store, { ...data.options, adaptive: true });
+  const view = await openZarrGridViewReader(source);
+  const loading = new CellRegionLoading();
+  const plan = {
+    id: 'left',
+    nativeRegion: { start: [0, 0, 0], end: [4, 4, 2] },
+    region: { start: [0, 0, 0], end: [1, 1, 2] },
+    levelIndex: 1,
+    priority: 0,
+    min: [0, 0, 0],
+    max: [0.5, 1, 1],
+  };
+  const options = fullViewOptions();
+  const style = { binCount: 4, valueRange: [0, 1], onUpdate() {}, onGridLoad() {} };
+  const controller = new AbortController();
+  let release;
+  try {
+    await loading.read(view, [plan], 0, options, style);
+    const original = loading.cells[0].mesh;
+    const get = data.store.get;
+    let requested = false;
+    const blocked = new Promise((resolve) => {
+      release = resolve;
+    });
+    data.store.get = async (path, options) => {
+      if (path === '/survey/0/c/0/0/0') {
+        requested = true;
+        await blocked;
+      }
+      return get(path, options);
+    };
+    const fine = { ...plan, levelIndex: 0, region: { start: [0, 0, 0], end: [4, 4, 2] } };
+    const pending = assert.rejects(
+      loading.read(view, [fine], 0, { ...options, signal: controller.signal }, style),
+      /camera moved/,
+    );
+    for (let attempt = 0; attempt < 100 && !requested; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(requested, true);
+    assert.equal(loading.cells[0].mesh, original);
+    controller.abort(new Error('camera moved'));
+    const reads = data.reads.length;
+    const returning = loading.read(view, [plan], 0, options, style);
+    release();
+    await Promise.all([pending, returning]);
+    assert.equal(loading.cells[0].mesh, original);
+    assert.equal(
+      data.reads.length,
+      reads,
+      'A cancelled refinement must not discard its completed overview',
+    );
+    assert.equal(loading.plans.get(plan.id).levelIndex, 1);
+    assert.equal(
+      loading.getDebugState(view).chunks.find((region) => region.id === plan.id).status,
+      'cached',
+      'An older cancellation must not recolor a region reused by the current view',
+    );
+  } finally {
+    controller.abort();
+    release?.();
+    loading.clear();
+    view.dispose();
+    source.dispose();
+  }
+});
+
+test('ground-only helpers keep physical heights that vary by column', async () => {
+  const data = fixture();
+  data.add('values', ['z', 'y', 'x'], [2, 1, 2], [2, 1, 2], () => 0.5);
+  data.add('heights', ['z', 'y', 'x'], [2, 1, 2], [2, 1, 2], ([z, , x]) => -10 + z * 10 + x, {
+    units: 'm',
+    positive: 'up',
+  });
+  data.add('ground', ['y', 'x'], [1, 2], [1, 2], () => 100, {
+    units: 'm',
+    positive: 'up',
+    actual_range: [100, 100],
+  });
+  const reader = await openZarrGridReader(data.store, {
+    field: 'values',
+    layout: { axes: ['z', 'y', 'x'], origin: [0, 1, 0], spacing: [1, -1, 1] },
+    verticalCoordinates: 'heights',
+    groundElevation: 'ground',
+  });
+
+  try {
+    const grid = await reader.read(0);
+    assert.equal(grid.vertical.layout, 'columns');
+    assert.deepEqual([...grid.vertical.centers], [-10, -9, 0, 1]);
+    assert.deepEqual([...grid.ground], [100, 100]);
+    const meshes = await prepareGridCells(grid, 4, [0, 1]);
+    assert.equal(meshes.length, 1);
+    assert.deepEqual([...meshes[0].grid.ground], [100, 100]);
+    assert.deepEqual([...meshes[0].grid.verticalBounds.values], [-15, -5, -14, -4, -5, 5, -4, 6]);
+  } finally {
+    reader.dispose();
   }
 });

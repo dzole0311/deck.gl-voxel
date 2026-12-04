@@ -635,3 +635,86 @@ test('coarse global cells stay inside geographic bounds during small pans and zo
     }
   }
 });
+
+test('native cell regions stay fixed through small pans and are ordered from the camera center', async () => {
+  const { selectCellRegions } = await import('../dist/viewport-loading/select-cell-regions.js');
+  const options = {
+    levels: [{ dimensions: [512, 512, 8], edges: { x: 0, y: 512, dx: 1, dy: -1 } }],
+    geometry: { dimensions: [512, 512, 8], origin: [0, 512, 0], spacing: [1, -1, 1] },
+    volumeToClip: [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, -1, -1, -1, 1],
+    viewportSize: [1024, 1024],
+    domain: { start: [0, 0, 0], end: [512, 512, 8] },
+    maxCells: 2_000_000,
+    maxBytes: 128 * 1024 * 1024,
+  };
+  const regions = selectCellRegions(options);
+  assert.ok(regions.length > 1);
+  assert.equal(
+    regions.reduce(
+      (area, { nativeRegion }) =>
+        area +
+        (nativeRegion.end[0] - nativeRegion.start[0]) *
+          (nativeRegion.end[1] - nativeRegion.start[1]),
+      0,
+    ),
+    512 * 512,
+  );
+  const distances = regions.map(({ nativeRegion }) =>
+    Math.hypot(
+      (nativeRegion.start[0] + nativeRegion.end[0]) / 2 - 256,
+      (nativeRegion.start[1] + nativeRegion.end[1]) / 2 - 256,
+    ),
+  );
+  assert.ok(
+    distances.every((distance, index) => index === 0 || distances[index - 1] <= distance),
+    'Regions nearest the camera center must be first regardless of the region size',
+  );
+  const moved = [...options.volumeToClip];
+  moved[12] += 0.01;
+  const next = selectCellRegions({
+    ...options,
+    volumeToClip: moved,
+    previous: new Map(regions.map((region) => [region.id, region])),
+  });
+  for (const region of next) {
+    const previous = regions.find((other) => other.id === region.id);
+    assert.ok(previous);
+    assert.deepEqual(region.nativeRegion, previous.nativeRegion);
+    assert.deepEqual(
+      region.region,
+      previous.region,
+      'Small pans must reuse the full prepared footprint',
+    );
+  }
+  const deep = selectCellRegions({
+    ...options,
+    levels: options.levels.map((level) => ({ ...level, dimensions: [512, 512, 411] })),
+    domain: { start: [0, 0, 0], end: [512, 512, 411] },
+    geometry: { ...options.geometry, dimensions: [512, 512, 411] },
+  });
+  assert.ok(
+    deep.every(
+      ({ region }) =>
+        region.end.reduce(
+          (count, end, axis) =>
+            count * Math.ceil((end - region.start[axis]) / (region.step?.[axis] ?? 1)),
+          1,
+        ) <= options.maxCells,
+    ),
+    'Budget the whole stable footprint rather than just its visible corner',
+  );
+  const defaultWidth = Math.max(
+    ...regions.map(({ nativeRegion }) => nativeRegion.end[0] - nativeRegion.start[0]),
+  );
+  const capped = selectCellRegions({ ...options, maxBytes: 16 * 1024, maxCells: 1024 });
+  assert.ok(
+    capped.every(
+      (region) => region.nativeRegion.end[0] - region.nativeRegion.start[0] < defaultWidth,
+    ),
+  );
+  assert.ok(
+    capped.every((region) =>
+      region.region.end.every((end, axis) => end > region.region.start[axis]),
+    ),
+  );
+});

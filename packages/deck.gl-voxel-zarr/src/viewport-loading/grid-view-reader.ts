@@ -1,3 +1,4 @@
+import { Matrix4 } from '@math.gl/core';
 import type { Vector3, VoxelGeometry } from 'deck.gl-voxel';
 import type { FieldMetadata } from '../arrays/array-interpretation.js';
 import type { VoxelDebugChunk, VoxelDebugState } from '../diagnostics.js';
@@ -13,20 +14,26 @@ import {
   getAxisCellBounds,
   getRegularVerticalAxis,
 } from '../grid-preparation/vertical-coordinates.js';
-import { DEFAULT_MAX_CACHE_BYTES, GridReader, type ZarrGridReaderOptions } from '../grid-reader.js';
+import { GridReader, type ZarrGridReaderOptions } from '../grid-reader.js';
 import { openZarrGridReader } from '../open-grid-reader.js';
-import { type GridBounds, getGridEdges } from '../renderer-inputs/map-coordinates.js';
+import {
+  type GridBounds,
+  getGridEdges,
+  projectGridPoint,
+} from '../renderer-inputs/map-coordinates.js';
 import type { MercatorResamplingPlan } from '../renderer-inputs/mercator-resampling.js';
 import {
   createGridVolumeGeometry,
   createGridVolumeLayout,
 } from '../renderer-inputs/prepare-volume.js';
 import type { ZarrStoreInput } from '../storage/store-types.js';
+import { type CellRegionSelection, selectCellRegions } from './select-cell-regions.js';
 import { type GridViewLevel, selectGridView } from './select-grid-view.js';
 import {
   describeGridRegionChunks,
   type GridChunkSelection,
   getChunkOutputRanges,
+  getReadPriority,
   selectGridChunks,
 } from './visible-chunks.js';
 
@@ -38,6 +45,11 @@ import {
  * behind the camera are not discarded early.
  */
 export interface GridViewOptions {
+  /** Display bounds after cell height stretching. Source preparation keeps physical heights. */
+  readonly displayGeometry?: VoxelGeometry;
+  readonly exaggeration?: number;
+  /** Earlier selected sources whose valid native samples own overlaps. */
+  readonly excludeSources?: readonly GridReader[];
   /** Fixed indices for extra dimensions such as forecast run. Use frameIndex for time. */
   readonly selection?: Readonly<Record<number, number>>;
 
@@ -77,6 +89,9 @@ export interface GridViewReader {
    */
   readonly geometry: VoxelGeometry | undefined;
 
+  /** Conservative physical-meter ground range for cell camera bounds. */
+  readonly groundRange?: readonly [number, number];
+
   /** Available time indices. Static fields have one frame. */
   readonly frameCount: number;
 
@@ -85,6 +100,16 @@ export interface GridViewReader {
 
   /** Full source XY extent in source coordinates before camera cropping. */
   readonly sourceBounds?: GridBounds;
+
+  /**
+   * Plans independently displayed native cells when a native mask is configured.
+   * Returns undefined for readers that use one prepared view instead.
+   * Does not read chunks or change the current display.
+   */
+  selectCellRegions?(
+    options: GridViewOptions,
+    previous?: ReadonlyMap<string, CellRegionSelection>,
+  ): readonly CellRegionSelection[] | undefined;
 
   /** Reads diagnostics without fetching data or changing scheduling priority. */
   getDebugState(): VoxelDebugState | undefined;
@@ -121,6 +146,8 @@ export async function openZarrGridViewReader(
   const ownsSource = !(input instanceof GridReader);
   const source = input instanceof GridReader ? input : await openZarrGridReader(input, options);
   const sourceOptions = source.options;
+  let groundRange: readonly [number, number] | undefined;
+
   const cancelOpening = (): void => source.dispose();
 
   if (ownsSource) {
@@ -128,6 +155,8 @@ export async function openZarrGridViewReader(
   }
 
   try {
+    groundRange = await source.getGroundRange(options.signal);
+
     if (sourceOptions.adaptive) {
       const fields = await source.getLevels(options.signal);
       // Explicit regions are source indices in the array selected during opening.
@@ -216,14 +245,21 @@ export async function openZarrGridViewReader(
         Math.max(edges.y, endY),
       ];
 
-      return createGridViewReader(source, geometry, undefined, ownsSource, {
-        levels,
-        domain,
-        outputDepth: regular.count,
-        vertical: descriptions.map((description) => description.vertical),
-        outputVertical: regular,
-        sourceBounds,
-      });
+      return createGridViewReader(
+        source,
+        geometry,
+        undefined,
+        ownsSource,
+        {
+          levels,
+          domain,
+          outputDepth: regular.count,
+          vertical: descriptions.map((description) => description.vertical),
+          outputVertical: regular,
+          sourceBounds,
+        },
+        groundRange,
+      );
     }
 
     const coordinate = source.field.coordinates.find((entry) => entry.role === 'z');
@@ -244,7 +280,7 @@ export async function openZarrGridViewReader(
       resampling = layout?.resampling;
     }
 
-    return createGridViewReader(source, geometry, resampling, ownsSource);
+    return createGridViewReader(source, geometry, resampling, ownsSource, undefined, groundRange);
   } catch (error) {
     if (ownsSource) {
       source.dispose();
@@ -270,9 +306,16 @@ function createGridViewReader(
     readonly outputVertical: GridVerticalAxis;
     readonly sourceBounds: GridBounds;
   },
+  groundRange?: readonly [number, number],
 ): GridViewReader {
   const lifetime = new AbortController();
-  let lastView: { key: string; grid: PreparedGrid } | undefined;
+  const volumeElevationScale =
+    adaptive && geometry?.spacing
+      ? geometry.spacing[2] / adaptive.outputVertical.spacing
+      : undefined;
+
+  let lastView:
+    { key: string; grid: PreparedGrid; excludedSources: readonly GridReader[] } | undefined;
   let debug: VoxelDebugState | undefined;
   let previousLevelIndex: number | undefined;
   let previousStride: number | undefined;
@@ -306,6 +349,27 @@ function createGridViewReader(
     }
 
     const signal = options ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal;
+    const camera = options && geometry ? new Matrix4(options.volumeToClip) : undefined;
+    const priorityForPosition =
+      camera && geometry
+        ? (x: number, y: number): number => {
+            const point = projectGridPoint(
+              x,
+              y,
+              source.field.geoZarr?.crs.code ?? source.options.layout?.crs,
+            );
+            const origin = geometry.origin ?? [0, 0, 0];
+            const spacing = geometry.spacing ?? [1, 1, 1];
+            const projected = camera.transform([
+              (point[0] - origin[0]) / (spacing[0] * geometry.dimensions[0]),
+              (point[1] - origin[1]) / (spacing[1] * geometry.dimensions[1]),
+              0.5,
+              1,
+            ]);
+
+            return getReadPriority(projected);
+          }
+        : undefined;
     const chunks: Omit<VoxelDebugChunk, 'status'>[] = [];
     let selectedChunks: GridChunkSelection[] | undefined;
     let plan: ReturnType<typeof selectGridView>;
@@ -426,7 +490,11 @@ function createGridViewReader(
       levelIndex,
       selectedChunks?.map((chunk) => chunk.key).sort(),
     ]);
-    const reusedView = lastView?.key === key;
+    const excludedSources = options?.excludeSources ?? [];
+    const sameExclusions =
+      lastView?.excludedSources.length === excludedSources.length &&
+      lastView.excludedSources.every((source, index) => source === excludedSources[index]);
+    const reusedView = lastView?.key === key && sameExclusions;
     const coordinatesById = new Map(selectedChunks?.map((chunk) => [chunk.key, chunk.coordinates]));
     const cachedChunkIds = new Set(
       selectedChunks
@@ -438,14 +506,34 @@ function createGridViewReader(
         return;
       }
 
+      const displayHeight = (fraction: number, lower: boolean): number => {
+        const display = options.displayGeometry ?? geometry;
+        const height =
+          (geometry.origin?.[2] ?? 0) +
+          fraction * (geometry.spacing?.[2] ?? 1) * geometry.dimensions[2];
+        const exaggeration = options.exaggeration ?? 1;
+        const shifts = groundRange?.map(
+          (ground) => ground * (volumeElevationScale ?? 1) * (1 - exaggeration),
+        ) ?? [0, 0];
+        const span = (display.spacing?.[2] ?? 1) * display.dimensions[2];
+        const forward = span > 0;
+        const shift = lower === forward ? Math.min(...shifts) : Math.max(...shifts);
+        const stretched = height * exaggeration + shift;
+
+        return (
+          (stretched - (display.origin?.[2] ?? 0)) /
+          ((display.spacing?.[2] ?? 1) * display.dimensions[2])
+        );
+      };
+
       debugField = readField;
       debugCoordinates = coordinatesById;
       debug = {
         frameIndex,
-        geometry,
+        geometry: options.displayGeometry ?? geometry,
         volumeToClip: options.volumeToClip,
         cacheBytes: source.cache.byteLength,
-        maxCacheBytes: source.options.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES,
+        maxCacheBytes: source.cache.maxBytes,
         reusedView,
         chunks: chunks.map((chunk) => {
           const coordinates = coordinatesById.get(chunk.id) ?? chunk.id.split(',').map(Number);
@@ -453,6 +541,12 @@ function createGridViewReader(
 
           return {
             ...chunk,
+            ...(groundRange &&
+              options.displayGeometry &&
+              adaptive && {
+                min: [chunk.min[0], chunk.min[1], displayHeight(chunk.min[2], true)] as Vector3,
+                max: [chunk.max[0], chunk.max[1], displayHeight(chunk.max[2], false)] as Vector3,
+              }),
             status: !chunk.selected
               ? 'outside'
               : cachedChunkIds.has(chunk.id)
@@ -463,7 +557,7 @@ function createGridViewReader(
       };
     };
 
-    if (lastView?.key === key) {
+    if (reusedView && lastView) {
       updateDebug(true);
 
       return lastView.grid;
@@ -477,11 +571,14 @@ function createGridViewReader(
         adaptive &&
         plan &&
         !lastView &&
+        !source.options.validity &&
         plan.levelIndex < adaptive.levels.length - 1 &&
         options?.onGridProgress
       ) {
         // Publish a coarse preview only before the first completed view. During
         // later pans keep the displayed coverage until the new view is complete.
+        // Native coverage can be much larger than a coarse scalar region. Read
+        // its planned view directly rather than expanding a whole-field preview.
         const overview = selectGridView({
           ...planOptions,
           fixedLevelIndex: adaptive.levels.length - 1,
@@ -490,6 +587,8 @@ function createGridViewReader(
         if (overview) {
           const coarse = await source.read(frameIndex, {
             signal,
+            ...(options.excludeSources && { excludeSources: options.excludeSources }),
+            ...(priorityForPosition && { priorityForPosition }),
             region: overview.region,
             levelIndex: overview.levelIndex,
             ...(options.selection && { selection: options.selection }),
@@ -502,6 +601,8 @@ function createGridViewReader(
 
       const grid = await source.read(frameIndex, {
         signal,
+        ...(options?.excludeSources && { excludeSources: options.excludeSources }),
+        ...(priorityForPosition && { priorityForPosition }),
         ...(region && { region }),
         ...(levelIndex !== undefined && { levelIndex }),
         ...(options?.priority !== undefined && { priority: options.priority }),
@@ -529,7 +630,7 @@ function createGridViewReader(
       // An older read may finish after a newer request. It must not replace the
       // view cache or the resolution history used to plan the next camera read.
       if (requestId === requestSequence) {
-        lastView = { key, grid };
+        lastView = { key, grid, excludedSources: [...excludedSources] };
         previousLevelIndex = levelIndex;
         previousStride = region?.step?.[0];
       }
@@ -539,25 +640,46 @@ function createGridViewReader(
       return grid;
     } catch (error) {
       updateDebug(false, signal.aborted ? 'cancelled' : 'error');
+
       throw error;
     }
   };
 
   return {
     gridReader: source,
+    ...(groundRange && { groundRange }),
     get geometry() {
       return geometry;
     },
     frameCount: source.frameCount,
     ...(adaptive && { sourceBounds: adaptive.sourceBounds }),
-    ...(adaptive &&
-      geometry?.spacing && {
-        volumeElevationScale: geometry.spacing[2] / adaptive.outputVertical.spacing,
-      }),
+    ...(volumeElevationScale !== undefined && { volumeElevationScale }),
     get levelPath() {
       return lastView?.grid.field.level?.path ?? source.field.level?.path ?? '.';
     },
     readPrepared,
+    selectCellRegions(options, previous) {
+      if (
+        !adaptive ||
+        !geometry ||
+        !options.viewportSize ||
+        !source.options.validity ||
+        source.options.vertical ||
+        source.options.levelPath
+      ) {
+        return undefined;
+      }
+
+      return selectCellRegions({
+        levels: adaptive.levels,
+        geometry,
+        volumeToClip: options.volumeToClip,
+        viewportSize: options.viewportSize,
+        domain: adaptive.domain,
+        ...getGridLimits(source.options),
+        ...(previous && { previous }),
+      });
+    },
     getDebugState: () =>
       debug && {
         ...debug,

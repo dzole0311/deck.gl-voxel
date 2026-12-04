@@ -1,4 +1,10 @@
-import type { RaymarchVoxelLayerProps, VoxelCellLayerProps, VoxelData } from 'deck.gl-voxel';
+import type {
+  CellMesh,
+  RaymarchVoxelLayerProps,
+  VoxelCellLayerProps,
+  VoxelData,
+} from 'deck.gl-voxel';
+import type { FieldMetadata } from './arrays/array-interpretation.js';
 import type { PreparedGrid } from './grid-preparation/grid-types.js';
 import type { GridReader, ZarrGridReaderOptions } from './grid-reader.js';
 import type { ZarrFetch, ZarrLoadOptions } from './layer-requests.js';
@@ -7,6 +13,14 @@ import type {
   GridViewReader,
   openZarrGridViewReader,
 } from './viewport-loading/grid-view-reader.js';
+
+/** One immutable displayed cell mesh with its source metadata for application picking. */
+export interface ZarrCellDisplay {
+  /** Stable within this field while its native footprint stays selected. */
+  readonly id: string;
+  readonly mesh: CellMesh;
+  readonly field: FieldMetadata;
+}
 
 /**
  * Options for {@link openZarrGridViewReader}. The layer
@@ -34,8 +48,19 @@ type ZarrSourceLayerProps = {
    */
   sourceOptions?: ZarrGridSourceOptions;
 
+  /** Earlier selected fields whose measured coverage owns overlaps before category filtering. */
+  excludeSources?: readonly GridReader[];
+
   /**
-   * Maximum samples in the selected source grid or prepared output.
+   * Borrows immutable meshes after a cell display changes during progress or completion.
+   * Useful for application picking. The list contains every currently displayed region.
+   * Keep its arrays unchanged so drawing and picking agree. Dense prepared grids are not retained.
+   */
+  onCellsUpdate?: (cells: readonly ZarrCellDisplay[]) => void;
+
+  /**
+   * Maximum scalar samples in the selected source grid or prepared output.
+   * Native validity can describe more cells and uses the reader's byte budget.
    * Overrides sourceOptions.maxCells when opening a store.
    * A supplied GridReader keeps its read budget. This prop still limits geographic volume output.
    * Grid copies and sample status arrays and cached chunks use additional memory.
@@ -69,14 +94,15 @@ type ZarrSourceLayerProps = {
   selection?: Readonly<Record<number, number>>;
 
   /**
-   * Prepared samples for either render mode. Camera selection may
-   * leave samples unread. Treat arrays as read-only.
+   * Prepared samples for either render mode. Native cells publish each completed
+   * region separately. Camera selection may leave samples unread. Treat arrays as read-only.
    */
   onGridLoad?: (grid: PreparedGrid) => void;
 
   /**
-   * Progress snapshots for either render mode. Value and status
-   * arrays are copied. Treat all arrays as read-only.
+   * Partial prepared grids during a region read. Value and status arrays are
+   * copied. Native masked cells publish completed regions through onCellsUpdate
+   * instead. Treat all arrays as read-only.
    */
   onGridProgress?: (grid: PreparedGrid) => void;
 

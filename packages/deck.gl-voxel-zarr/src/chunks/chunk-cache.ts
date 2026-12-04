@@ -35,6 +35,7 @@ export class ChunkCache<K, T> {
   private readonly pending = new Map<K, PendingRead<T>>();
   private readonly queue: PendingRead<T>[] = [];
   private queueDirty = false;
+  private drainScheduled = false;
   private bytes = 0;
   private active = 0;
   private readonly maxRequests: number;
@@ -204,7 +205,15 @@ export class ChunkCache<K, T> {
         abort();
       }
 
-      this.drain();
+      // Zarrita can enqueue several chunks in one turn. Wait until that batch
+      // is queued so its first request also follows priority rather than array order.
+      if (!this.drainScheduled) {
+        this.drainScheduled = true;
+        queueMicrotask(() => {
+          this.drainScheduled = false;
+          this.drain();
+        });
+      }
     });
   }
 

@@ -348,3 +348,22 @@ test('disposal cancels subscribers even when a source ignores cancellation', asy
   assert.equal(cache.byteLength, 0);
   await assert.rejects(cache.read(array, [0]), /disposed/);
 });
+
+test('Zarrita chunk batches start at the highest-priority chunk and keep array order in the result', async () => {
+  const started = [];
+  const array = await controlledArray(async ([index]) => {
+    started.push(index);
+    return chunk([index * 2, index * 2 + 1]);
+  });
+  const cache = new SourceChunkCache({ maxBytes: 1024, maxRequests: 1 });
+
+  try {
+    const values = await get(
+      cache.wrapArray(array, { priority: ([index]) => Math.abs(index - 2) }),
+    );
+    assert.equal(started[0], 2);
+    assert.deepEqual([...values.data], [0, 1, 2, 3, 4, 5, 6, 7]);
+  } finally {
+    cache.dispose();
+  }
+});

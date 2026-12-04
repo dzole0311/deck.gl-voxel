@@ -261,6 +261,9 @@ interface GridViewSelectionOptions {
   /** Last completed level index used to avoid switching near a resolution threshold. */
   readonly previousLevelIndex?: number;
 
+  /** Prepare the complete geometry footprint so native cell regions survive small pans. */
+  readonly wholeRegion?: boolean;
+
   /** Last completed horizontal source-index step. */
   readonly previousStride?: number;
 
@@ -361,8 +364,8 @@ export function selectGridView(options: GridViewSelectionOptions): GridViewSelec
         stride,
         first,
         last,
-        visibleFirst,
-        visibleLast,
+        options.wholeRegion ? first : visibleFirst,
+        options.wholeRegion ? last : visibleLast,
         options.verticalRegion,
       );
 

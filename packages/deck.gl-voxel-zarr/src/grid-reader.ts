@@ -1,7 +1,12 @@
 import type { Vector3 } from 'deck.gl-voxel';
+import { type NumberDataType, open, root, type Array as ZarrArray } from 'zarrita';
 import type { FieldMetadata, FieldMetadataOptions } from './arrays/array-interpretation.js';
 import { readFieldLevels } from './arrays/array-levels.js';
-import type { Axis } from './arrays/coordinate-metadata.js';
+import {
+  type Axis,
+  getVerticalScale,
+  readCoordinateMetadata,
+} from './arrays/coordinate-metadata.js';
 import { SourceChunkCache } from './chunks/source-chunk-cache.js';
 import {
   getGridDimensions,
@@ -60,6 +65,23 @@ export interface ZarrGridLayout {
 /** Selects a Zarr array or a supported GeoZarr multiscale group and configures reads of selected regions. */
 export interface ZarrGridReaderOptions {
   /**
+   * Store-root-relative validity array. Nonzero finite values mark measured samples.
+   * It uses the finest grid's named dimensions even when scalar overviews are selected.
+   */
+  readonly validity?: string;
+
+  /**
+   * Store-root-relative ground height array with declared length units and an
+   * actual_range attribute. Heights are decoded to positive-up meters. Cells
+   * exaggerate about this surface. Omit to exaggerate about zero.
+   * The array uses the finest grid's named XY dimensions.
+   */
+  readonly groundElevation?: string;
+
+  /** Shared decoded chunks for several fields in one store. The caller owns disposal. */
+  readonly cache?: SourceChunkCache;
+
+  /**
    * Selects resolution and a smaller source region for camera reads.
    * Explicit regions constrain navigation. A levelPath keeps that stored resolution.
    * Navigation bounds are initialized from frame zero. Supply a shared vertical
@@ -106,7 +128,8 @@ export interface ZarrGridReaderOptions {
   readonly verticalPositive?: 'up' | 'down';
 
   /**
-   * Maximum samples in either the selected native region or the prepared output.
+   * Maximum scalar samples in either the selected native region or the prepared output.
+   * Native validity may cover more cells and is limited by maxBytes.
    * Grid copies and source chunks use additional memory. This does not cap total process memory.
    * @default 2000000
    */
@@ -170,7 +193,7 @@ export interface ZarrGridReaderOptions {
 /** Read options that can change without reopening the source. */
 export type GridReadOptions = Pick<
   PrepareGridOptions,
-  'signal' | 'onProgress' | 'priority' | 'readRegions'
+  'signal' | 'onProgress' | 'priority' | 'readRegions' | 'priorityForPosition' | 'nativeRegion'
 > & {
   /**
    * Native indices in the selected resolution. Omit to use the configured region
@@ -180,6 +203,9 @@ export type GridReadOptions = Pick<
 
   /** Index in {@link GridReader.getLevels}. Omit to use the array selected during opening. */
   readonly levelIndex?: number;
+
+  /** Earlier sources whose valid coverage takes priority over this field. */
+  readonly excludeSources?: readonly GridReader[];
 
   /**
    * Changes fixed indices for dimensions other than X/Y/Z without reopening
@@ -191,13 +217,87 @@ export type GridReadOptions = Pick<
 /**
  * Owns the selected array metadata and source chunk cache for either render mode.
  * Each read creates its own prepared arrays. Concurrent reads share source chunks only.
- * Disposal cancels pending work and releases the cache without closing the store.
+ * Disposal cancels its reads and releases an owned cache. A supplied cache stays caller-owned.
  */
 export class GridReader {
-  /** Shared decoded chunks. Release them through this reader's dispose method. */
+  /** Decoded source chunks. A supplied cache stays caller-owned after this reader is disposed. */
   readonly cache: SourceChunkCache;
   private readonly lifetime = new AbortController();
   private levels: Promise<readonly FieldMetadata[]> | undefined;
+  private coverageLevels: Promise<readonly FieldMetadata[]> | undefined;
+
+  /**
+   * Remembers the mask and ground grid placement for the last time and dimension
+   * selection. Overlap checks can then reuse the height coordinates after source
+   * chunks leave the cache. This read belongs to the reader, so cancelling one
+   * caller does not cancel it for others.
+   */
+  private coverageGeometry:
+    | { readonly selectionKey: string; readonly promise: ReturnType<typeof readGridGeometry> }
+    | undefined;
+
+  private readonly openedArrays = new Map<string, Promise<ZarrArray<NumberDataType>>>();
+
+  /**
+   * Reads the declared ground range as positive-up meters without reading ground chunks.
+   * Map views use this range to include every stretched column in their camera bounds.
+   * Cancelling one caller does not cancel metadata shared by other views.
+   */
+  async getGroundRange(signal?: AbortSignal): Promise<readonly [number, number] | undefined> {
+    this.lifetime.signal.throwIfAborted();
+    signal?.throwIfAborted();
+
+    if (!this.options.groundElevation) {
+      return undefined;
+    }
+
+    const array = await this.openNumericArray(this.options.groundElevation, signal);
+    const range = array.attrs.actual_range;
+    const scale = getVerticalScale(readCoordinateMetadata(array, { role: 'z' }));
+
+    if (!Array.isArray(range) || range.length !== 2 || !range.every(Number.isFinite)) {
+      throw new Error(
+        'Ground elevation needs a finite actual_range for conservative camera bounds.',
+      );
+    }
+
+    const first = Number(range[0]) * scale;
+    const last = Number(range[1]) * scale;
+
+    return [Math.min(first, last), Math.max(first, last)];
+  }
+
+  /** Opens a numeric helper array without reading its chunks. Failed opens can be retried. */
+  private async openNumericArray(
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<ZarrArray<NumberDataType>> {
+    this.lifetime.signal.throwIfAborted();
+    signal?.throwIfAborted();
+    let pending = this.openedArrays.get(path);
+
+    if (!pending) {
+      pending = open(root(this.field.array.store).resolve(path), {
+        kind: 'array',
+        signal: this.lifetime.signal,
+      })
+        .then((array) => {
+          if (!array.is('number')) {
+            throw new Error(`Expected a numeric array at ${path}.`);
+          }
+
+          return array;
+        })
+        .catch((error: unknown) => {
+          this.openedArrays.delete(path);
+
+          throw error;
+        });
+      this.openedArrays.set(path, pending);
+    }
+
+    return waitForMetadata(pending, signal);
+  }
 
   constructor(
     readonly field: FieldMetadata,
@@ -231,10 +331,12 @@ export class GridReader {
         fixedDimensionIndices: { ...options.fixedDimensionIndices },
       }),
     };
-    this.cache = new SourceChunkCache({
-      maxBytes: options.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES,
-      maxRequests: options.maxRequests ?? DEFAULT_MAX_REQUESTS,
-    });
+    this.cache =
+      options.cache ??
+      new SourceChunkCache({
+        maxBytes: options.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES,
+        maxRequests: options.maxRequests ?? DEFAULT_MAX_REQUESTS,
+      });
   }
 
   /**
@@ -246,7 +348,31 @@ export class GridReader {
 
     const field = await this.readField(options.levelIndex, options.signal);
 
-    return prepareFieldGrid(field, this.prepareOptions(field, frameIndex, options));
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, this.lifetime.signal])
+      : this.lifetime.signal;
+    const empty = options.readRegions?.length === 0;
+    // Validate the requested frame before any coordinate or mask read.
+    this.resolveSelection(frameIndex, options.selection);
+    const coverage = empty
+      ? undefined
+      : await this.getCoverageSource(signal, true, frameIndex, options.selection);
+    const excluded = await Promise.all(
+      (empty ? [] : (options.excludeSources ?? [])).map((source) =>
+        source.getCoverageSource(
+          signal,
+          false,
+          source.frameCount === 1 ? 0 : frameIndex,
+          options.selection,
+        ),
+      ),
+    );
+
+    return prepareFieldGrid(field, {
+      ...this.prepareOptions(field, frameIndex, options),
+      ...(coverage && { coverage }),
+      excludedCoverage: excluded.filter((entry) => entry !== undefined),
+    });
   }
 
   /**
@@ -264,6 +390,7 @@ export class GridReader {
       signal: this.lifetime.signal,
     }).catch((error: unknown) => {
       this.levels = undefined;
+
       throw error;
     });
 
@@ -271,33 +398,80 @@ export class GridReader {
     // only once. A failed open clears it above so a later read can retry.
     const pending = this.levels;
 
-    if (!signal) {
-      return pending;
+    return waitForMetadata(pending, signal);
+  }
+
+  /** Opens helper arrays and describes their native grid independently of scalar overviews. */
+  private async getCoverageSource(
+    signal: AbortSignal,
+    includeGround = true,
+    frameIndex = 0,
+    selection?: Readonly<Record<number, number>>,
+  ) {
+    const { validity } = this.options;
+    const groundElevation = includeGround ? this.options.groundElevation : undefined;
+
+    if (!includeGround && !validity) {
+      throw new Error('Each excluded source needs a configured validity array.');
     }
 
-    // Cancelling one view must not cancel metadata needed by another view of this source.
-    return new Promise((resolve, reject) => {
-      const abort = (): void => {
-        signal.removeEventListener('abort', abort);
-        reject(signal.reason);
-      };
+    if (!validity && !groundElevation) {
+      return undefined;
+    }
 
-      signal.addEventListener('abort', abort, { once: true });
-      pending.then(
-        (levels) => {
-          signal.removeEventListener('abort', abort);
-          resolve(levels);
-        },
-        (error: unknown) => {
-          signal.removeEventListener('abort', abort);
-          reject(error);
-        },
-      );
+    const { levelPath, ...metadataOptions } = fieldMetadataOptions(this.options);
 
-      if (signal.aborted) {
-        abort();
-      }
-    });
+    // A pinned scalar overview does not resize its native validity or ground arrays.
+    // Reuse level interpretation to find their finest placement independently.
+    let levels: readonly FieldMetadata[];
+
+    if (levelPath === undefined) {
+      levels = await this.getLevels(signal);
+    } else {
+      this.coverageLevels ??= readFieldLevels(this.field, {
+        ...metadataOptions,
+        signal: this.lifetime.signal,
+      }).catch((error: unknown) => {
+        this.coverageLevels = undefined;
+
+        throw error;
+      });
+      levels = await waitForMetadata(this.coverageLevels, signal);
+    }
+
+    const field = levels[0] ?? this.field;
+    const selectionKey = JSON.stringify(this.resolveSelection(frameIndex, selection));
+
+    if (this.coverageGeometry?.selectionKey !== selectionKey) {
+      const promise = readGridGeometry(
+        field,
+        this.prepareOptions(field, frameIndex, {
+          signal: this.lifetime.signal,
+          ...(selection && { selection }),
+          region: { start: [0, 0, 0], end: [1, 1, this.dimensions[2]] },
+        }),
+      ).catch((error: unknown) => {
+        if (this.coverageGeometry?.promise === promise) {
+          this.coverageGeometry = undefined;
+        }
+
+        throw error;
+      });
+
+      this.coverageGeometry = { selectionKey, promise };
+    }
+
+    const geometry = await waitForMetadata(this.coverageGeometry.promise, signal);
+
+    return {
+      field,
+      selection: geometry.context.selection,
+      horizontal: geometry.horizontal,
+      vertical: geometry.vertical,
+      cache: this.cache,
+      ...(validity && { validity: await this.openNumericArray(validity, signal) }),
+      ...(groundElevation && { ground: await this.openNumericArray(groundElevation, signal) }),
+    };
   }
 
   private async readField(levelIndex?: number, signal?: AbortSignal): Promise<FieldMetadata> {
@@ -358,7 +532,7 @@ export class GridReader {
   async describe(
     frameIndex = 0,
     signal?: AbortSignal,
-    options: Pick<GridReadOptions, 'region' | 'levelIndex'> & {
+    options: Pick<GridReadOptions, 'region' | 'levelIndex' | 'selection'> & {
       readonly useOutputVertical?: boolean;
     } = {},
   ) {
@@ -398,8 +572,15 @@ export class GridReader {
   /** Cancels only this source's requests. Repeated disposal is safe. */
   dispose(): void {
     this.lifetime.abort(new Error('The Zarr grid reader has been disposed.'));
-    this.cache.dispose();
+
+    if (!this.options.cache) {
+      this.cache.dispose();
+    }
+
+    this.openedArrays.clear();
     this.levels = undefined;
+    this.coverageLevels = undefined;
+    this.coverageGeometry = undefined;
   }
 }
 
@@ -415,4 +596,35 @@ export function fieldMetadataOptions(options: ZarrGridReaderOptions): FieldMetad
     ...(options.verticalPositive && { verticalPositive: options.verticalPositive }),
     ...(options.verticalBounds && { verticalBounds: options.verticalBounds }),
   };
+}
+
+/** Cancels one caller's wait while metadata remains available to other views. */
+function waitForMetadata<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return pending;
+  }
+
+  // Cancelling one view must not cancel metadata needed by another view of this source.
+  return new Promise((resolve, reject) => {
+    const abort = (): void => {
+      signal.removeEventListener('abort', abort);
+      reject(signal.reason);
+    };
+
+    signal.addEventListener('abort', abort, { once: true });
+    pending.then(
+      (metadata) => {
+        signal.removeEventListener('abort', abort);
+        resolve(metadata);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      },
+    );
+
+    if (signal.aborted) {
+      abort();
+    }
+  });
 }

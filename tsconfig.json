@@ -12,6 +12,9 @@
     },
     {
       "path": "./examples/weather-explorer"
+    },
+    {
+      "path": "./examples/aem"
     }
   ]
 }

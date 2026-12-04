@@ -1,6 +1,7 @@
 import type { Affine } from '@developmentseed/affine';
 import type { GeoZarrMetadata } from '@developmentseed/geozarr';
 import type { Vector3 } from 'deck.gl-voxel';
+import type { NumberDataType, Array as ZarrArray } from 'zarrita';
 import type { FieldMetadata } from '../arrays/array-interpretation.js';
 import type { SourceChunkCache } from '../chunks/source-chunk-cache.js';
 
@@ -109,6 +110,24 @@ export interface PreparedGrid {
   };
   readonly vertical: GridVerticalCoordinates;
 
+  /** Positive-up ground meters in X-fastest XY order. Omit for a zero reference surface. */
+  readonly ground?: Float32Array;
+
+  /**
+   * Native measured coverage for cells when scalar values come from an overview.
+   * Volumes use the sampled values and readiness above. Coverage arrays stay read-only.
+   */
+  readonly nativeCoverage?: {
+    readonly dimensions: Vector3;
+    readonly horizontal: PreparedGrid['horizontal'];
+    readonly vertical: GridVerticalCoordinates;
+    /** Packed measured-cell flags with the least-significant bit first. */
+    readonly validity: Uint8Array;
+    readonly ground: Float32Array;
+    /** Unmasked scalar samples in this grid's output order. */
+    readonly values: Float32Array;
+  };
+
   /** Regular interval sampling uses the output cell size to approximate stored cell thickness. */
   readonly verticalSampling: 'native' | 'linear' | 'interval';
 }
@@ -122,8 +141,39 @@ export interface GridReadRegion {
   readonly priority?: number;
 }
 
+/**
+ * Opened mask and ground arrays with their native grid placement.
+ * Selecting a scalar overview does not resize these helper arrays.
+ */
+export interface GridCoverageSource {
+  readonly field: FieldMetadata;
+  readonly selection: Readonly<Record<number, number>>;
+  /** Placement of the first native sample center. */
+  readonly horizontal: PreparedGrid['horizontal'];
+  readonly vertical: GridVerticalCoordinates;
+  readonly cache: SourceChunkCache;
+  readonly validity?: ZarrArray<NumberDataType>;
+  readonly ground?: ZarrArray<NumberDataType>;
+}
+
 /** Options for preparing a bounded grid. Rendering and display settings are separate. */
 export interface PrepareGridOptions {
+  /** Scores a source XY position for camera scheduling. Lower scores read first. */
+  readonly priorityForPosition?: (x: number, y: number) => number;
+
+  /**
+   * XY bounds in the finest grid for native validity and ground reads.
+   * The scalar region can use a coarser resolution. Only X/Y indices apply here.
+   * Height selection comes from region and keeps the stored physical coordinates.
+   */
+  readonly nativeRegion?: GridRegion;
+
+  /** Optional native validity and ground arrays. They share the scalar read's cancellation. */
+  readonly coverage?: GridCoverageSource;
+
+  /** Earlier measured coverage that must stay hidden here even when categories are filtered. */
+  readonly excludedCoverage?: readonly GridCoverageSource[];
+
   readonly cache: SourceChunkCache;
   readonly region: GridRegion;
 
@@ -151,7 +201,8 @@ export interface PrepareGridOptions {
   readonly vertical?: GridVerticalAxis;
 
   /**
-   * Maximum samples in either the selected source grid or the output grid.
+   * Maximum scalar samples in either the selected source grid or the output grid.
+   * Native validity can cover more cells and stays bounded by maxBytes.
    * @default 2000000
    */
   readonly maxCells?: number;

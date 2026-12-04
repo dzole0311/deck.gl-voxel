@@ -7,15 +7,17 @@ import {
   type VoxelData,
   VoxelLayer,
 } from 'deck.gl-voxel';
+import type { VoxelDebugState } from './diagnostics.js';
 import { DEFAULT_MAX_CELLS, type PreparedGrid } from './grid-preparation/grid-types.js';
 import { DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_REQUESTS } from './grid-reader.js';
 import { createZarrTransport, fetchZarrRequest, type ZarrLoadOptions } from './layer-requests.js';
 import { prepareGridCells } from './renderer-inputs/prepare-cells.js';
 import { prepareGridVolume } from './renderer-inputs/prepare-volume.js';
+import { CellRegionLoading } from './viewport-loading/cell-region-loading.js';
 import type { GridViewOptions, GridViewReader } from './viewport-loading/grid-view-reader.js';
 import { openZarrGridViewReader } from './viewport-loading/grid-view-reader.js';
 import { FULL_GRID_TO_CLIP } from './viewport-loading/visible-chunks.js';
-import type { ZarrVoxelLayerProps } from './zarr-voxel-layer-props.js';
+import type { ZarrCellDisplay, ZarrVoxelLayerProps } from './zarr-voxel-layer-props.js';
 
 type PreparedDisplay = { readonly grid: PreparedGrid } & (
   | { readonly kind: 'cells'; readonly meshes: CellMesh[] }
@@ -35,7 +37,9 @@ const DEFAULT_REQUEST_TIMEOUT = 0;
  * Other fields read their configured selected region.
  * Keep the same layer ID to keep the field and source cache across time and render-mode changes.
  * Cancelled older reads cannot publish values or meshes.
- * Removing the layer cancels its view and renderer children release their GPU resources.
+ * Native masked cells retain completed region meshes for reuse up to 256 MiB per layer.
+ * Removing the layer releases retained meshes and cancels its view.
+ * Renderer children release their GPU resources.
  * A GridReader supplied by the caller remains caller-owned.
  */
 export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
@@ -57,6 +61,7 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
 
   /** Keeps the byte-request hook separate from Deck's generic fetch signature. */
   constructor(props: ZarrVoxelLayerProps);
+
   constructor(props: Pick<ZarrVoxelLayerProps, 'pickable' | 'renderMode'>) {
     super({ ...props, pickable: props.pickable ?? props.renderMode === 'cells' });
   }
@@ -67,6 +72,8 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
     /** Last completed result to restore if a later read fails. */
     completed: PreparedDisplay | undefined;
     loading: boolean;
+    nativeCells: boolean;
+    cellRegions: CellRegionLoading;
     lifecycle: {
       readerPromise: Promise<GridViewReader> | undefined;
       reader: GridViewReader | undefined;
@@ -92,6 +99,8 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
       displayed: undefined,
       completed: undefined,
       loading: false,
+      nativeCells: false,
+      cellRegions: new CellRegionLoading(),
       lifecycle: {
         readerPromise: undefined,
         reader: undefined,
@@ -107,8 +116,11 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
   override get isLoaded(): boolean {
     return (
       super.isLoaded &&
-      this.state?.displayed?.kind === (this.props.renderMode === 'cells' ? 'cells' : 'volume') &&
-      !this.state?.loading
+      (this.props.visible === false ||
+        (!this.state?.loading &&
+          (this.state?.nativeCells ||
+            this.state?.displayed?.kind ===
+              (this.props.renderMode === 'cells' ? 'cells' : 'volume'))))
     );
   }
 
@@ -125,6 +137,7 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
   /** Starts opening in a promise so validation and I/O failures share the same error path. */
   override updateState({ props, oldProps, changeFlags }: UpdateParameters<this>): void {
     const lifecycle = this.state.lifecycle;
+
     const sourceChanged =
       !lifecycle.readerPromise ||
       props.source !== oldProps.source ||
@@ -135,6 +148,22 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
       props.maxCacheBytes !== oldProps.maxCacheBytes ||
       props.maxRequests !== oldProps.maxRequests ||
       props.requestTimeout !== oldProps.requestTimeout;
+
+    if (props.visible === false) {
+      // A source changed while hidden must not be mistaken for the already open
+      // source when the layer becomes visible again. Delay opening until then.
+      if (sourceChanged) {
+        this.closeSource();
+      }
+
+      clearTimeout(lifecycle.timer);
+      lifecycle.timer = undefined;
+      lifecycle.reading?.abort();
+      this.cancelPreparation();
+      this.setLoading(false);
+
+      return;
+    }
 
     if (sourceChanged) {
       this.closeSource();
@@ -147,8 +176,10 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
 
     if (
       sourceChanged ||
+      oldProps.visible === false ||
       props.frameIndex !== oldProps.frameIndex ||
-      !equalOptions(props.selection, oldProps.selection)
+      !equalOptions(props.selection, oldProps.selection) ||
+      !equalOptions(props.excludeSources, oldProps.excludeSources)
     ) {
       clearTimeout(lifecycle.timer);
       lifecycle.timer = undefined;
@@ -162,7 +193,7 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
     ) {
       const grid = lifecycle.preparing?.grid ?? this.state.displayed?.grid;
 
-      if (this.usesAdaptiveReads && !lifecycle.reading) {
+      if (this.state.nativeCells || (this.usesAdaptiveReads && !lifecycle.reading)) {
         void this.loadGrid();
       } else if (grid) {
         void this.displayGrid(grid, undefined, 'style').catch((error: unknown) =>
@@ -253,7 +284,7 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
     const geometry = reader.geometry;
     const exaggeration =
       current.props.renderMode === 'cells' ? (current.props.exaggeration ?? 1) : 1;
-    const volume =
+    let volume =
       exaggeration === 1
         ? geometry
         : {
@@ -269,12 +300,36 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
               (geometry.spacing?.[2] ?? 1) * exaggeration,
             ] as const,
           };
+
+    if (current.props.renderMode === 'cells' && reader.groundRange) {
+      const scale = reader.volumeElevationScale ?? 1;
+      const shifts = reader.groundRange.map((ground) => ground * scale * (1 - exaggeration));
+      const first = volume.origin?.[2] ?? 0;
+      const last = first + (volume.spacing?.[2] ?? 1) * volume.dimensions[2];
+      const low = Math.min(first, last) + Math.min(...shifts);
+      const high = Math.max(first, last) + Math.max(...shifts);
+      const start = first < last ? low : high;
+      const end = first < last ? high : low;
+
+      volume = {
+        ...volume,
+        origin: [volume.origin?.[0] ?? 0, volume.origin?.[1] ?? 0, start],
+        spacing: [
+          volume.spacing?.[0] ?? 1,
+          volume.spacing?.[1] ?? 1,
+          (end - start) / volume.dimensions[2],
+        ],
+      };
+    }
+
     const volumeToClip = new Matrix4(viewport.viewProjectionMatrix).multiplyRight(
       getVoxelVolumeToCommon({ ...current.props, volume }, viewport),
     );
 
     return {
       volumeToClip,
+      displayGeometry: volume,
+      exaggeration,
       viewportSize: [viewport.width, viewport.height],
       elevationMode: current.props.renderMode === 'cells' ? 'latitude' : 'uniform',
       signal,
@@ -328,6 +383,9 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
 
       const signal = this.requestSignal(request);
       const options: GridViewOptions = {
+        ...(this.current.props.excludeSources && {
+          excludeSources: this.current.props.excludeSources,
+        }),
         ...(this.viewOptions(signal) ?? { volumeToClip: FULL_GRID_TO_CLIP, signal }),
         ...(this.current.props.selection && { selection: this.current.props.selection }),
         onGridProgress: (partial) => {
@@ -357,6 +415,41 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
           }
         },
       };
+      const plans =
+        this.current.props.renderMode === 'cells'
+          ? reader.selectCellRegions?.(options, this.state.cellRegions.plans)
+          : undefined;
+
+      if (plans) {
+        const current = this.current;
+        current.validateCellPlacement();
+        current.setState({ nativeCells: true, displayed: undefined, completed: undefined });
+        const props = current.props;
+
+        if (props.renderMode !== 'cells') {
+          return;
+        }
+
+        await current.state.cellRegions.read(reader, plans, frameIndex, options, {
+          binCount: props.palette.length / 4,
+          valueRange: props.valueRange ?? [0, 1],
+          onUpdate: () => {
+            signal.throwIfAborted();
+            this.current.setState({ nativeCells: true });
+            this.current.props.onCellsUpdate?.(this.current.cellDisplay());
+          },
+          onGridLoad: (grid) => this.current.props.onGridLoad?.(grid),
+        });
+
+        return;
+      }
+
+      if (this.current.state.nativeCells) {
+        this.current.state.cellRegions.clear();
+        this.current.setState({ nativeCells: false });
+        this.current.props.onCellsUpdate?.([]);
+      }
+
       const grid = await reader.readPrepared(frameIndex, options);
 
       signal.throwIfAborted();
@@ -365,8 +458,14 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
       this.current.props.onGridLoad?.(grid);
     } catch (error: unknown) {
       if (!request.signal.aborted && !(error instanceof Error && error.name === 'AbortError')) {
+        request.abort(error);
         this.current.cancelPreparation();
         this.current.setState({ displayed: this.current.state.completed });
+
+        if (this.current.props.renderMode === 'cells') {
+          this.current.props.onCellsUpdate?.(this.current.cellDisplay());
+        }
+
         this.current.raiseError(
           error instanceof Error ? error : new Error(String(error)),
           'loading Zarr data',
@@ -411,16 +510,7 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
       let displayed: PreparedDisplay;
 
       if (current.props.renderMode === 'cells') {
-        if (
-          (current.props.coordinateSystem !== 'cartesian' &&
-            current.props.coordinateSystem !== 'default') ||
-          current.props.modelMatrix ||
-          current.props.coordinateOrigin?.some((value) => value !== 0)
-        ) {
-          throw new Error(
-            'Cells use common Cartesian coordinates. Supply physical placement in sourceOptions instead of a layer coordinate transform.',
-          );
-        }
+        current.validateCellPlacement();
 
         const meshes = await prepareGridCells(
           grid,
@@ -452,6 +542,10 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
       prepareSignal.throwIfAborted();
       this.current.setState({ displayed, ...(complete && { completed: displayed }) });
 
+      if (displayed.kind === 'cells') {
+        this.current.props.onCellsUpdate?.(this.current.cellDisplay());
+      }
+
       if (displayed.kind === 'volume') {
         if (update === 'complete') {
           this.current.props.onVolumeLoad?.(displayed.volume);
@@ -464,6 +558,56 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
         lifecycle.preparing = undefined;
       }
     }
+  }
+
+  /** Drawing and application picking must use the same ready palette bins. */
+  private cellDisplay(): readonly ZarrCellDisplay[] {
+    if (this.props.renderMode !== 'cells') {
+      return [];
+    }
+
+    const displayed = this.state.displayed;
+    const cells = this.state.nativeCells
+      ? this.state.cellRegions.cells
+      : displayed?.kind === 'cells'
+        ? displayed.meshes.map((mesh, index) => ({
+            id: String(index),
+            mesh,
+            field: displayed.grid.field,
+          }))
+        : [];
+    const binCount = this.props.palette.length / 4;
+
+    // A new palette size needs new mesh bins. Keep incompatible old meshes out
+    // of both drawing and picking until their replacement is ready.
+    return cells.filter(({ mesh }) => mesh.count > 0 && mesh.binCount === binCount);
+  }
+
+  private validateCellPlacement(): void {
+    const props = this.current.props;
+
+    if (
+      (props.coordinateSystem !== 'cartesian' && props.coordinateSystem !== 'default') ||
+      props.modelMatrix ||
+      props.coordinateOrigin?.some((value) => value !== 0)
+    ) {
+      throw new Error(
+        'Cells use common Cartesian coordinates. Supply physical placement in sourceOptions instead of a layer coordinate transform.',
+      );
+    }
+  }
+
+  /** Reads current loading and display bounds without fetching data or changing priorities. */
+  getDebugState(): VoxelDebugState | undefined {
+    const current = this.current;
+    const reader = current.state?.lifecycle.reader;
+
+    return (
+      reader &&
+      (current.state.nativeCells
+        ? current.state.cellRegions.getDebugState(reader)
+        : reader.getDebugState())
+    );
   }
 
   private reportPreparationError(error: unknown): void {
@@ -482,22 +626,19 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
 
     if (this.props.renderMode === 'cells') {
       const props = this.props;
-      const meshes = displayed?.kind === 'cells' ? displayed.meshes : [];
 
-      return meshes
-        .filter((mesh) => mesh.count > 0)
-        .map(
-          (mesh, index) =>
-            new VoxelLayer({
-              ...this.getSubLayerProps({ id: `cells-${index}` }),
-              renderMode: 'cells',
-              mesh,
-              palette: props.palette,
-              exaggeration: props.exaggeration ?? 1,
-              visibleBins: props.visibleBins ?? 0xffffffff,
-              ...(props.physicalClipBounds && { physicalClipBounds: props.physicalClipBounds }),
-            }),
-        );
+      return this.cellDisplay().map(
+        ({ mesh, id }) =>
+          new VoxelLayer({
+            ...this.getSubLayerProps({ id: `cells-${id}` }),
+            renderMode: 'cells',
+            mesh,
+            palette: props.palette,
+            exaggeration: props.exaggeration ?? 1,
+            visibleBins: props.visibleBins ?? 0xffffffff,
+            ...(props.physicalClipBounds && { physicalClipBounds: props.physicalClipBounds }),
+          }),
+      );
     }
 
     if (displayed?.kind !== 'volume') {
@@ -507,6 +648,8 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
     const {
       source: _source,
       sourceOptions: _sourceOptions,
+      excludeSources: _excludeSources,
+      onCellsUpdate: _onCellsUpdate,
       selection: _selection,
       onGridLoad: _onGridLoad,
       onGridProgress: _onGridProgress,
@@ -563,6 +706,8 @@ export class ZarrVoxelLayer extends CompositeLayer<ZarrVoxelLayerProps> {
     lifecycle.opening = undefined;
     lifecycle.reading?.abort();
     lifecycle.reading = undefined;
+    this.state.cellRegions.clear();
+    this.state.nativeCells = false;
     lifecycle.reader?.dispose();
     lifecycle.reader = undefined;
     lifecycle.readerPromise = undefined;

@@ -26,6 +26,14 @@ import type { MercatorResamplingPlan } from '../renderer-inputs/mercator-resampl
  */
 const MAX_VISIBLE_READ_PRIORITY = 100;
 
+/** Scores a clip-space point using the same center-first rule for scalar and helper chunks. */
+export function getReadPriority(projected: ArrayLike<number>): number {
+  const distance =
+    Math.hypot(projected[0] ?? 0, projected[1] ?? 0) / (Math.abs(projected[3] ?? 0) || 1);
+
+  return Math.min(MAX_VISIBLE_READ_PRIORITY, distance);
+}
+
 /** Source chunk selected for copying into a dense output grid. */
 export interface GridChunkSelection {
   readonly key: string;
@@ -194,10 +202,8 @@ export function selectGridChunks(
           (min[2] + max[2]) / 2,
         ];
         const projected = transform.transform([...center, 1]);
-        const distance =
-          Math.hypot(projected[0] ?? 0, projected[1] ?? 0) / (Math.abs(projected[3] ?? 0) || 1);
         const key = chunkCoordinates.join(',');
-        const priority = Math.min(MAX_VISIBLE_READ_PRIORITY, distance);
+        const priority = getReadPriority(projected);
 
         debug?.push({
           id: key,
@@ -379,10 +385,7 @@ export function describeGridRegionChunks(
           (min[2] + max[2]) / 2,
           1,
         ]);
-        const priority = Math.min(
-          MAX_VISIBLE_READ_PRIORITY,
-          Math.hypot(center[0] ?? 0, center[1] ?? 0) / (Math.abs(center[3] ?? 0) || 1),
-        );
+        const priority = getReadPriority(center);
 
         result.push({
           key: `${field.array.path}:${coordinates.join(',')}`,

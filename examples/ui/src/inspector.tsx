@@ -46,6 +46,7 @@ function signature(state: VoxelDebugState | undefined): string {
   );
 
   return [
+    state.unit,
     state.frameIndex,
     state.volumeToClip.join(','),
     state.cacheBytes,
@@ -170,6 +171,7 @@ export const ChunkInspector = memo(function ChunkInspector({
   }, [view, outlines, frozen, selected, cameraMode]);
 
   const chunks = state?.chunks ?? [];
+  const regionUnits = state?.unit === 'region';
   const selectedChunk = chunks.find((chunk) => chunk.id === selected);
   const count = (status: VoxelDebugChunk['status']) =>
     chunks.filter((chunk) => chunk.status === status).length;
@@ -288,7 +290,9 @@ export const ChunkInspector = memo(function ChunkInspector({
                 </span>
               </div>
               <div className="flex items-start gap-3">
-                <span className="w-10 shrink-0 font-medium text-foreground">Chunks</span>
+                <span className="w-10 shrink-0 font-medium text-foreground">
+                  {regionUnits ? 'Regions' : 'Chunks'}
+                </span>
                 <ul className="flex flex-wrap gap-x-3 gap-y-1" aria-label="Chunk status key">
                   {(
                     [
@@ -324,9 +328,13 @@ export const ChunkInspector = memo(function ChunkInspector({
               <h3 className="text-sm font-medium">Data</h3>
               <p role="status" className="min-w-0 truncate leading-4 text-muted-foreground">
                 {state && frozen
-                  ? 'Chunk selection frozen'
+                  ? regionUnits
+                    ? 'Region selection frozen'
+                    : 'Chunk selection frozen'
                   : state && selectionPending
-                    ? 'Updating chunk selection…'
+                    ? regionUnits
+                      ? 'Updating region selection…'
+                      : 'Updating chunk selection…'
                     : state?.reusedView
                       ? 'Reused assembled view'
                       : ''}
@@ -338,7 +346,9 @@ export const ChunkInspector = memo(function ChunkInspector({
                   id="debug-counters"
                   className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs tabular-nums"
                 >
-                  <dt className="text-muted-foreground">Selected chunks</dt>
+                  <dt className="text-muted-foreground">
+                    {regionUnits ? 'Selected regions' : 'Selected chunks'}
+                  </dt>
                   <dd className="text-right">
                     {selectedCount} / {chunks.length}
                   </dd>
@@ -395,7 +405,7 @@ export const ChunkInspector = memo(function ChunkInspector({
             ) : null}
           </div>
           <div className="grid gap-2 [&_[data-slot=native-select-wrapper]]:w-full">
-            <Label htmlFor="debug-chunk">Chunk</Label>
+            <Label htmlFor="debug-chunk">{regionUnits ? 'Region' : 'Chunk'}</Label>
             <div className="flex items-center gap-2 [&_[data-slot=native-select-wrapper]]:min-w-0 [&_[data-slot=native-select-wrapper]]:flex-1">
               <NativeSelect
                 id="debug-chunk"
@@ -403,7 +413,9 @@ export const ChunkInspector = memo(function ChunkInspector({
                 value={selectedChunk ? selected : ''}
                 onChange={(event) => setSelected(event.target.value)}
               >
-                <NativeSelectOption value="">All chunks</NativeSelectOption>
+                <NativeSelectOption value="">
+                  {regionUnits ? 'All regions' : 'All chunks'}
+                </NativeSelectOption>
                 <ChunkOptions chunks={chunks} />
               </NativeSelect>
               {onReload ? (
